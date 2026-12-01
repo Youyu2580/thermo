@@ -1,0 +1,49 @@
+name: watchdog
+
+# 兜底：主 workflow 的定时任务如果被 GitHub 延迟或整轮丢掉，
+# 收盘后检查 Pages 上的数据日期，不是今天就重新 dispatch 一次。
+on:
+  schedule:
+    # 北京 18:45 / 21:45 / 22:45（UTC 10:45 / 13:45 / 14:45）
+    - cron: "45 10,13,14 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch main workflow if stale
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, time, urllib.request
+          repo = os.environ["REPO"]
+          today = (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime("%Y-%m-%d")
+          url = "https://youyu2580.github.io/%s/data.json?t=%d" % (repo.split("/")[1], int(time.time()))
+          try:
+              with urllib.request.urlopen(url, timeout=20) as r:
+                  d = json.loads(r.read().decode())
+                            fresh = d.get("date") == today
+          except Exception as e:
+              print("read error:", e)
+              fresh = False
+          print("today=%s fresh=%s" % (today, fresh))
+          if fresh:
+              print("already fresh, skip")
+              raise SystemExit(0)
+          req = urllib.request.Request(
+              "https://api.github.com/repos/%s/actions/workflows/daily.yml/dispatches" % repo,
+              data=json.dumps({"ref": "main"}).encode(),
+              method="POST",
+              headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                       "Accept": "application/vnd.github+json",
+                       "User-Agent": "watchdog"})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print("dispatched, status", r.status)
+          PY
