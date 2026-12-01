@@ -2,7 +2,7 @@ name: daily-thermo
 
 on:
   schedule:
-    - cron: "35 8,10 * * 1-5"   # 北京 16:35 / 18:35 各一次：16:35 出当天行情，18:35 补中证 PE 与国债曲线（这两项 17 点后才出当天数）
+    - cron: "5,35 7-14 * * 1-5"
   workflow_dispatch:
 
 permissions:
