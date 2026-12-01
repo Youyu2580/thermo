@@ -2,6 +2,7 @@ name: watchdog
 
 # 兜底：主 workflow 的定时任务如果被 GitHub 延迟或整轮丢掉，
 # 收盘后检查 Pages 上的数据日期，不是今天就重新 dispatch 一次。
+# 只在北京时间 15:30–24:00、且今天确实有行情数据时才动作（凌晨/周末/节假日自动跳过）。
 on:
   schedule:
     # 北京 18:45 / 21:45 / 22:45（UTC 10:45 / 13:45 / 14:45）
@@ -24,7 +25,22 @@ jobs:
           python3 - <<'PY'
           import datetime, json, os, time, urllib.request
           repo = os.environ["REPO"]
-          today = (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime("%Y-%m-%d")
+          bj = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+          today = bj.strftime("%Y-%m-%d")
+          if bj.hour < 15 or (bj.hour == 15 and bj.minute < 30):
+              print("outside 15:30-24:00 window, skip")
+              raise SystemExit(0)
+          try:
+              u = "https://ifzq.gtimg.cn/appstock/app/kline/kline?param=sh000001,day,,,3"
+              with urllib.request.urlopen(u, timeout=20) as r:
+                  kd = json.loads(r.read().decode())
+              last_bar = kd["data"]["sh000001"]["day"][-1][0]
+          except Exception as e:
+              print("tencent error:", e)
+              last_bar = None
+          if last_bar != today:
+              print("no trading bar for today (last=%s), skip" % last_bar)
+              raise SystemExit(0)
           url = "https://youyu2580.github.io/%s/data.json?t=%d" % (repo.split("/")[1], int(time.time()))
           try:
               with urllib.request.urlopen(url, timeout=20) as r:
