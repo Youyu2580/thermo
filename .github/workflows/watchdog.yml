@@ -29,7 +29,7 @@ jobs:
           try:
               with urllib.request.urlopen(url, timeout=20) as r:
                   d = json.loads(r.read().decode())
-                            fresh = d.get("date") == today
+              fresh = d.get("date") == today
           except Exception as e:
               print("read error:", e)
               fresh = False
