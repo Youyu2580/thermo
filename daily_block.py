@@ -343,14 +343,16 @@ def build(md=None):
                 continue
             if name[:1] in ("N", "C") and len(name) > 1 and "\u4e00" <= name[1] <= "\u9fff":
                 continue
+            # 2026-12-04：涨跌停统计不含 ST（5% 板另算）。ST 的 5% 板和
+            # 主流 10/20% 板不是同一种赚钱效应，混在一起会和东财/同花顺对不上。
+            if "ST" in name.upper():
+                continue
             lim = 10.0
             code = sym[2:]
             if sym.startswith("bj") or code[:1] in ("4", "8", "9"):
                 lim = 30.0
             elif code.startswith(("300", "301", "688", "689")):
                 lim = 20.0
-            if "ST" in name.upper() and lim == 10.0:
-                lim = 5.0
             if pct >= lim - 0.15:
                 lu += 1
             elif pct <= -(lim - 0.15):
