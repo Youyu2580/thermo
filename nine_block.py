@@ -263,27 +263,32 @@ def build(payload):
     facts = (f"科创50 {_p(kc.get('chg'))}、创业板 {_p(cyb.get('chg'))}、"
              f"中证1000 {_p(zz1000.get('chg'))}；成长内部价差 {_p((kc.get('chg') or 0) - (cyb.get('chg') or 0))}"
              f"（科创50−创业板），20 日科创50 {_p(kc.get('r20'))}")
-    if (kc.get("chg") or 0) > 0 and (cyb.get("chg") or 0) < 0:
-        act, note = "等确认", "成长内部一强一弱，别用科创50代表全部成长"
-    elif (kc.get("chg") or 0) < 0 and (cyb.get("chg") or 0) < 0 and (zz1000.get("chg") or 0) < 0:
+    k_chg, c_chg, z_chg = kc.get("chg") or 0, cyb.get("chg") or 0, zz1000.get("chg") or 0
+    # 2026-12-04：补齐「龙头双跌 + 小盘独涨」分支。旧版落进 else 会写成
+    # 「成长内部同向，趋势没坏」并给看多，与事实（科创50/创业板双跌）相反。
+    if k_chg > 0 and c_chg > 0 and z_chg > 0:
+        act, note = "持有", "成长三线同向走强，趋势没坏"
+    elif k_chg < 0 and c_chg < 0 and z_chg < 0:
         act, note = "回避", "成长三条线同步走弱"
-    elif (kc.get("chg") or 0) < 0 < (cyb.get("chg") or 0):
-        act, note = "等确认", "创业板强、科创50弱，成长内部在换手"
-    elif (kc.get("chg") or 0) > 0 and (cyb.get("chg") or 0) > 0 and (zz1000.get("chg") or 0) < 0:
+    elif k_chg > 0 and c_chg > 0 and z_chg < 0:
         act, note = "等确认", "科创/创业强、中证1000 没跟上，别把小盘当成长"
+    elif k_chg < 0 and c_chg < 0 and z_chg > 0:
+        act, note = "观望", "龙头双跌、小盘独涨，成长内部背离"
+    elif (k_chg > 0) != (c_chg > 0):
+        act, note = "等确认", "科创50 与创业板一强一弱，成长内部在换手"
     else:
-        act, note = "持有", "成长内部同向，趋势没坏"
+        act, note = "观望", "成长内部涨跌互现，等方向"
     rows.append({"k": "B", "name": "成长投资", "facts": facts, "action": act, "note": note})
 
     # C 宏观策略：量 + 资金 + 利率 + 贴水
     parts = []
     if amt:
         if d_amt is not None:
-            parts.append(f"两市成交 {amt:.0f} 亿，{_yi(d_amt)}，环比 {amt_ratio:.2f}")
+            parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），{_yi(d_amt)}，环比 {amt_ratio:.2f}")
         elif today.get("amt_ratio") is not None:
-            parts.append(f"两市成交 {amt:.0f} 亿，沪深300 量比 {today['amt_ratio']:.2f}")
+            parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），沪深300 成交额/20日均 {today['amt_ratio']:.2f}")
         else:
-            parts.append(f"两市成交 {amt:.0f} 亿")
+            parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所）")
     if vol_pct is not None:
         parts.append(f"20 日量能分位 {vol_pct}%")
     if flow is not None:
@@ -341,7 +346,7 @@ def build(payload):
 
     # F 游资短线：涨跌停 + 赚钱效应
     lu, ld = daily.get("lu"), daily.get("ld")
-    facts = (f"涨停 {lu if lu is not None else '—'} 家、跌停 {ld if ld is not None else '—'} 家；"
+    facts = (f"涨停 {lu if lu is not None else '—'} 家、跌停 {ld if ld is not None else '—'} 家（均不含 ST）；"
              f"全市场涨 {daily.get('up', '—')} / 跌 {daily.get('dn', '—')}"
              f"（涨家占比 {daily.get('up_ratio', '—')}%），中位 {_p(daily.get('med'))}")
     if lu is not None and ld is not None and ld > lu:
