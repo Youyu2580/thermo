@@ -672,6 +672,15 @@ def render(p):
         basis_html = (f'<div class="alert">⚠ 期指基差停在 <b>{bb["asof"]}</b>（本页主数据 {p["date"]}）'
                       f'——下面这张卡片是旧值，当天的贴水/升水没算出来。原因：{why}</div>'
                       + basis_html)
+    # 逐块 stale：daily / nine 各自带日期，沿用旧值时要标出来是谁旧了（不只基差）
+    dd = p.get("daily") or {}
+    if dd.get("date") and p.get("date") and dd["date"] != p["date"]:
+        daily_html = (f'<div class="alert">⚠ 每日体检停在 <b>{dd["date"]}</b>（本页主数据 {p["date"]}）'
+                      f'——涨停/成交额/涨家占比是旧值。</div>' + daily_html)
+    nn = p.get("nine") or {}
+    if nn.get("date") and p.get("date") and nn["date"] != p["date"]:
+        nine_html = (f'<div class="alert">⚠ 九流派停在 <b>{nn["date"]}</b>（本页主数据 {p["date"]}）'
+                     f'——下面这张表是旧值，别当今天用。</div>' + nine_html)
     lag_note = ""
     ma_d = svg_path(p["rs_ma_series"])
     lo = min(p["rs_series"]); hi = max(p["rs_series"])
@@ -750,7 +759,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 @media(max-width:480px){{.chk .row{{flex-direction:column;gap:2px}}.chk .r{{text-align:left}}}}
 </style></head><body><div class="wrap">
 <h1>资金温度计 · 量价版的行情判定</h1>
-<div class="sub">数据截至 {p['date']} 收盘{lag_note} · 生成于 {p['updated']} · 仅供自己复盘，不构成投资建议</div>
+<div class="sub">数据截至 {p['date']} 收盘 · 最近交易日 {md or '—'} {'✓' if md == p.get('date') else '⚠'} {lag_note}· 生成于 {p['updated']} · 仅供自己复盘，不构成投资建议</div>
 {lag_html}
 <div class="hero">
   <div class="regime">{p['regime']} · {label}</div>
