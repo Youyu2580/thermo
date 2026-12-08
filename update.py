@@ -549,6 +549,16 @@ def main():
             if prev.get("rows"):
                 payload["nine"] = prev
                 print("[warn] 九流派沿用上次数据")
+    try:
+        payload["etf"] = etf_share_block(payload)
+    except Exception as e:  # noqa
+        print(f"[warn] ETF 份额取数失败: {e}")
+        prev = dict(prev_payload().get("etf") or {})
+        if prev.get("hist"):
+            prev["stale"] = True
+            prev["err"] = f"{type(e).__name__}: {e}"[:200]
+            payload["etf"] = prev
+            print("[warn] ETF 份额沿用上次数据")
     with open("site/data.json", "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
 
@@ -604,7 +614,6 @@ def top_cards(p):
     if p.get("share_asof") and p.get("share_asof") != p.get("date"):
         share_note = f" · 截至 {p['share_asof']}"
     return f"""<div class="grid">
-  <div class="card"><div class="k">大盘量能（20日均额分位）</div><div class="v {tone_vol}">{vol_txt}<small>{ratio_txt}{amt_note}</small></div></div>
   <div class="card"><div class="k">红利相对强度（vs 60日线）</div><div class="v"><span class="{rs_cls}">{rs_lbl}</span><small>5日 {rs_5} · 20日 {rs_20}</small></div></div>
   <div class="card"><div class="k">红利{p["share_unit"]}占比（20日均）</div><div class="v" style="font-size:20px">{share_txt}<small>20日均 · 5日 {share_5d}{share_note}</small></div></div>
   <div class="card"><div class="k">中证全指 PE / 历史分位</div><div class="v" style="font-size:20px">{pe_txt}<small>{pe_note}</small></div></div>
@@ -640,6 +649,192 @@ def val_chart(v):
 <text x="10" y="{yy(v['lo']) + 20}" fill="#2fd47a" font-size="13">低估线 {v['lo']}</text>
 </svg>
 <div class="sub">蓝线=中证全指市盈率（含银行，官方口径）· 红=均值+1σ · 黄=均值 · 绿=均值−1σ · 沪深300 {v.get('pe300') or '-'} · 中证金融 {v.get('pe_bank') or '-'}</div>
+</div></details>"""
+
+
+# ---------- 资金三态 / 宽度证伪 / ETF 份额（2026-12-09 增补） ----------
+# 设计原则：只做「裁决提示」，不参与 12 项打分，也不合成新分数。
+ETF_BROAD = [("1.510300", "沪深300ETF"), ("1.510050", "上证50ETF"), ("1.588000", "科创50ETF"),
+             ("0.159915", "创业板ETF"), ("1.510500", "中证500ETF")]
+ETF_SECTOR = [("1.512480", "半导体ETF"), ("1.512660", "军工ETF"), ("1.512880", "证券ETF"),
+              ("1.512170", "医疗ETF"), ("1.515030", "新能车ETF")]
+
+
+def _em_etf_shares():
+    """东财 ETF 列表：总市值 ÷ 价格 ≈ 份额（亿份）。
+
+    用 clist 不用 stock/get：后者在本机经常被直接断开（RemoteDisconnected）。
+    单页上限 200 条，全市场约 1400 只 ETF，翻 8 页；先探一个能用的域名再连续翻，
+    每页间隔 0.2s，避免被当成爬虫（本机实测连续猛打会被整段断开）。
+    份额是"份额"，不是成交额——宽基份额增=申购，行业份额增=追涨。
+    """
+    hosts = ("push2.eastmoney.com", "82.push2.eastmoney.com", "push2delay.eastmoney.com")
+    tmpl = ("https://%s/api/qt/clist/get?po=0&np=1&fltt=2&invt=2"
+            "&fid=f12&fs=b:MK0021&fields=f2,f12,f14,f20&pz=200&pn=%d")
+
+    def page(host, pn):
+        for i in range(2):
+            try:
+                req = urllib.request.Request(
+                    tmpl % (host, pn), headers=dict(HDR, Referer="https://quote.eastmoney.com/"))
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    return json.loads(r.read().decode("utf-8", "ignore"))
+            except Exception:  # noqa
+                time.sleep(0.8 * (i + 1))
+        return None
+
+    host = None
+    first = None
+    for h in hosts:
+        j = page(h, 1)
+        if j and (j.get("data") or {}).get("diff"):
+            host, first = h, j
+            break
+    if not host:
+        return {}
+    got = {}
+    for pn in range(1, 9):
+        j = first if pn == 1 else page(host, pn)
+        if not j:
+            continue
+        diff = (j.get("data") or {}).get("diff") or []
+        if not diff:
+            break
+        for x in diff:
+            try:
+                code, px, mc = str(x.get("f12")), float(x.get("f2")), float(x.get("f20"))
+            except (TypeError, ValueError):
+                continue
+            if px > 0 and mc > 0:
+                got[code] = mc / px / 1e8
+        time.sleep(0.2)
+    return got
+
+
+def etf_share_block(payload):
+    """宽基/行业 ETF 份额 + 自建 20 日变化（云端每天跑，历史自然攒出来，不从外部回补）。"""
+    prev = (prev_payload().get("etf") or {})
+    hist = [h for h in (prev.get("hist") or []) if isinstance(h, dict) and h.get("d")][-60:]
+    sh = _em_etf_shares()
+    if not sh:
+        raise RuntimeError("东财 ETF 列表为空")
+
+    def total(pairs):
+        vals, miss = [], []
+        for secid, name in pairs:
+            code = secid.split(".")[1]
+            if code in sh:
+                vals.append(sh[code])
+            else:
+                miss.append(name)
+        return sum(vals), miss
+
+    broad, mb = total(ETF_BROAD)
+    sector, ms = total(ETF_SECTOR)
+    d = payload["date"]
+    if not hist or hist[-1]["d"] != d:
+        hist.append({"d": d, "b": round(broad, 1), "s": round(sector, 1)})
+    hist = hist[-60:]
+
+    def chg(key, n):
+        if len(hist) <= n or not hist[-1 - n].get(key):
+            return None
+        return round((hist[-1][key] / hist[-1 - n][key] - 1) * 100, 2)
+
+    return {"asof": d, "broad": round(broad, 1), "sector": round(sector, 1),
+            "b5": chg("b", 5), "b20": chg("b", 20), "s5": chg("s", 5), "s20": chg("s", 20),
+            "n": len(hist), "miss": mb + ms, "hist": hist}
+
+
+def fund_strip(p):
+    """资金三态：量 / 流 / 对冲。前两个投票，对冲只报状态——它是拥挤度，不是方向。"""
+    t = p.get("today") or {}
+    vol, ratio = p.get("vol_pct"), t.get("amt_ratio")
+    flow = (p.get("nine") or {}).get("src_flow")
+    bb = p.get("basis") or {}
+    rows = bb.get("rows") or []
+    ifr = next((x for x in rows if x.get("prod") == "IF"), (rows[0] if rows else {}))
+
+    v_vote = None if vol is None else (1 if vol >= 50 else (-1 if vol <= 35 else 0))
+    f_vote = None if flow is None else (1 if flow > 0 else (-1 if flow < 0 else 0))
+    v_cls = "up" if v_vote == 1 else ("dn" if v_vote == -1 else "dim2")
+    f_cls = "up" if f_vote == 1 else ("dn" if f_vote == -1 else "dim2")
+    if v_vote and f_vote and v_vote == f_vote:
+        tag, tcls = "两票同向", "dim"
+    elif v_vote and f_vote:
+        tag, tcls = "分歧", "warn"
+    else:
+        tag, tcls = "一票未定", "dim"
+
+    v_sub = "20 日均额分位" + (f" · 量比 {ratio:.2f}" if ratio is not None else "")
+    f_sub = "东财口径主力净流入" if flow is not None else "主力取数失败（缺一票）"
+    ann, pctl, win = ifr.get("ann"), ifr.get("pct"), bb.get("window")
+    if ann is None:
+        d_val, d_sub = "—", "基差未取到"
+    else:
+        d_val = f"{ann:+.1f}%"
+        d_sub = (f"IF 年化 · {win or 250} 日分位 {pctl}%（只报状态）"
+                 if pctl is not None else f"IF 年化 · {win or 250} 日窗口")
+    return f"""<div class="fund">
+<div class="fund-h"><b>资金三态</b><span class="badge {tcls}">{tag}</span>
+<span class="dim2">量 / 流 投票，对冲只报状态 · 不参与打分</span></div>
+<div class="fund-r">
+<div><div class="k">量</div><div class="v {v_cls}">{'—' if vol is None else str(vol) + '%'}</div><div class="sub">{v_sub}</div></div>
+<div><div class="k">流</div><div class="v {f_cls}">{'—' if flow is None else f'{flow:+.0f} 亿'}</div><div class="sub">{f_sub}</div></div>
+<div><div class="k">对冲</div><div class="v dim2">{d_val}</div><div class="sub">{d_sub}</div></div>
+</div></div>"""
+
+
+def breadth_flag(p):
+    """宽度证伪：指数和「多数票」往两个方向走时才提示，单日噪声大，只作提示不作信号。"""
+    d = p.get("daily") or {}
+    ur = d.get("up_ratio")
+    m20 = (d.get("ma20") or {}).get("pct")
+    px, ma = p.get("px"), p.get("ma20")
+    if px is None or ma is None or ur is None:
+        return ""
+    if px > ma and (ur < 40 or (m20 is not None and m20 < 40)):
+        w = f"、均线宽度 {m20:.0f}%" if m20 is not None else ""
+        return f'<span class="badge warn" title="单日噪声大，只作提示">假涨：涨家 {ur:.0f}%{w}</span>'
+    if px <= ma and ur > 60:
+        return f'<span class="badge warn" title="单日噪声大，只作提示">跌不动：涨家 {ur:.0f}%</span>'
+    return ""
+
+
+def etf_details(p):
+    e = p.get("etf") or {}
+    if not e.get("asof"):
+        return ""
+    b20, s20 = e.get("b20"), e.get("s20")
+    pos = None
+    for s in p.get("sectors") or []:
+        if s.get("name") == "沪深300":
+            pos = s.get("pos")
+    if b20 is None:
+        head = f"宽基 {e['broad']:.0f} 亿份 · 建库中 {e.get('n', 1)}/21 日"
+        verdict = "份额变化需要 20 个交易日才有意义，先只看总量。"
+    else:
+        head = f"宽基 20 日 {b20:+.1f}% · 行业 20 日 {'—' if s20 is None else f'{s20:+.1f}%'}"
+        if b20 >= 3 and p.get("px") is not None and p.get("ma250") and p["px"] < p["ma250"]:
+            verdict = "宽基份额低位放量申购：常见于机构/国家队托底，方向偏反向（利多），但不保证立刻见底。"
+        elif b20 <= -3:
+            verdict = "宽基净赎回：托底资金在撤，比指数本身更值得警惕。"
+        elif s20 is not None and s20 >= 10:
+            extra = f"，且指数 60 日位置已 {pos:.0f}%" if pos is not None else ""
+            verdict = f"行业份额放量：追涨结构，警惕见顶{extra}。"
+        else:
+            verdict = "无显著异动。"
+    miss = ("　未取到：" + "、".join(e["miss"])) if e.get("miss") else ""
+    stale = (f'　⚠ 沿用 {e.get("asof")} 旧值（{e.get("err", "取数失败")}）' if e.get("stale") else "")
+    return f"""<details><summary>ETF 份额 · {head}</summary>
+<div class="card" style="padding:14px 18px">
+<div class="chk"><div class="row"><div class="l">宽基合计（510300/510050/588000/159915/510500）</div>
+<div class="r">{e['broad']:.0f} 亿份<div class="n">5 日 {'—' if e.get('b5') is None else f"{e['b5']:+.1f}%"} · 20 日 {'—' if b20 is None else f'{b20:+.1f}%'}</div></div></div>
+<div class="row"><div class="l">行业合计（512480/512660/512880/512170/515030）</div>
+<div class="r">{e['sector']:.0f} 亿份<div class="n">5 日 {'—' if e.get('s5') is None else f"{e['s5']:+.1f}%"} · 20 日 {'—' if s20 is None else f'{s20:+.1f}%'}</div></div></div>
+</div>
+<div class="sub">{verdict}{miss}{stale}</div>
+<div class="sub">口径：份额 ≈ 东财总市值 ÷ 价格，误差 &lt;1%；分红/份额拆分会造成跳变。历史由本页每天运行累积，不从外部回补。</div>
 </div></details>"""
 
 
@@ -699,6 +894,24 @@ def render(p):
         if p["bear"] else ""
     )
     share_txt = f'{p["share"]}%' + (f'（5日 {p["share_5d"]:+.1f}%）' if p["share_5d"] is not None else "") if p["share"] is not None else "—"
+    # 折叠区：九流派 / 主线排名 / 基差 三块默认收起，第一屏只留「档位 + 资金三态 + 每日体检」
+    n9 = p.get("nine") or {}
+    rows9 = n9.get("rows") or []
+    if rows9:
+        bull = sum(1 for r in rows9 if r.get("stance") == "bull")
+        bear = sum(1 for r in rows9 if r.get("stance") == "bear")
+        neu = len(rows9) - bull - bear
+        nine_sum = f"多 {bull} · 空 {bear} · 观望 {neu}"
+    else:
+        nine_sum = "点开看"
+    if nine_html:
+        nine_fold = f'<details class="fold"><summary>九流派速扫 · {nine_sum}</summary>{nine_html}</details>'
+    else:
+        nine_fold = ""
+    bb0 = ((p.get("basis") or {}).get("rows") or [{}])[0]
+    basis_sum = f'IF {bb0.get("ann"):+.1f}%（年化）' if bb0.get("ann") is not None else "明细"
+    basis_fold = (f'<details class="fold"><summary>期指基差 · {basis_sum}</summary>{basis_html}</details>'
+                  if basis_html else "")
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>资金温度计 {p['date']}</title>
@@ -714,6 +927,14 @@ h1{{font-size:18px;font-weight:600;margin:0 0 4px}}
 .alert{{margin:14px 0;background:#2d1b1b;border:1px solid #6e2b2b;border-radius:8px;padding:12px 16px;color:#ffb4b4;font-size:14px}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:18px 0}}
 .card{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px 16px}}
+/* 资金三态：三格一行，量/流投票，对冲只报状态 */
+.fund{{margin:18px 0;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px 18px}}
+.fund-h{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}}
+.fund-h b{{font-size:14px;color:#e6edf3}}
+.fund-r{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:10px}}
+.fund-r .v{{font-size:24px}}
+.dim2{{color:#8b949e}}
+.fold summary{{color:#8b949e;font-size:13px}}
 .k{{color:#8b949e;font-size:12px}}
 .v{{font-size:22px;font-weight:600;margin-top:4px}}
 .v small{{display:block;font-size:12px;color:#8b949e;font-weight:400;margin-top:6px}}
@@ -763,15 +984,17 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 {lag_html}
 <div class="hero">
   <div class="regime">{p['regime']} · {label}</div>
-  <div class="verdict">沪深300 {p['px']}（{p['above200']:+.1f}% vs 200日线）· 红利/300 比值{'站上' if p['rs_above'] else '跌破'} 60日线</div>
+  <div class="verdict">沪深300 {p['px']}（{p['above200']:+.1f}% vs 200日线）· 红利/300 比值{'站上' if p['rs_above'] else '跌破'} 60日线 {breadth_flag(p)}</div>
 </div>
+{fund_strip(p)}
     {daily_html}{bear_box}
 {cards_html}
-{nine_html}
-<h2>主线候选排名（20日相对沪深300超额）</h2>
+{etf_details(p)}
+{nine_fold}
+<details class="fold"><summary>主线候选排名（20 日相对沪深300超额 · 前 8）</summary>
 <div class="card">
 <table><tr><th>#</th><th>板块</th><th>20日超额</th><th>5日超额</th><th>60日位置</th></tr>{sec_html}</table>
-</div>
+</div></details>
 <details><summary>红利 / 沪深300 相对强弱曲线（近 120 交易日 · 蓝=比值 灰=60日线）</summary>
 <div class="card" style="padding:12px 16px">
 <svg viewBox="0 0 560 120" preserveAspectRatio="none">
@@ -781,7 +1004,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 <div class="sub">区间 {lo:.4f} ~ {hi:.4f} · 上行=钱在往红利躲，下行=钱在往进攻跑</div>
 </div></details>
 {vchart}
-{basis_html}
+{basis_fold}
 <div class="foot">口径：量能分位=20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接。数据源：中证指数官网、新浪期货、东方财富。{p['src_note']}</div>
 </div></body></html>"""
 
