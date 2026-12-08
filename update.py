@@ -803,7 +803,9 @@ def fund_strip(p):
     """资金三态：量 / 流 / 对冲。前两个投票，对冲只报状态——它是拥挤度，不是方向。"""
     t = p.get("today") or {}
     vol, ratio = p.get("vol_pct"), t.get("amt_ratio")
-    flow = (p.get("nine") or {}).get("src_flow")
+    n9 = p.get("nine") or {}
+    # 九流派沿用旧值时，主力资金也是旧值——宁可显示"—"，不拿隔夜数据当今天
+    flow = n9.get("src_flow") if (not n9.get("date") or n9.get("date") == p.get("date")) else None
     bb = p.get("basis") or {}
     rows = bb.get("rows") or []
     ifr = next((x for x in rows if x.get("prod") == "IF"), (rows[0] if rows else {}))
