@@ -672,62 +672,92 @@ def _etf_rows_map(rows):
     return got
 
 
+_ETF_UT = "fa5fd1943c7b386f172d6893dbfba10b"
+_ETF_PROBE = {}
+
+
+def _etf_secid(code):
+    return ("1." if code[0] in "56" else "0.") + code
+
+
 def _em_etf_shares():
-    """东财：先按目标 10 只一把抓（ulist），不行再翻全市场列表（clist）。
+    """东财三路取数，谁通用谁：ulist 一把抓 → 逐只 stock/get → 翻全市场列表。
 
     份额 ≈ 总市值 ÷ 价格，误差 <1%（价格≈净值）。份额是"份额"不是成交额：
     宽基份额增=申购（国家队/机构常用），行业份额增=追涨。
-    clist 单页上限 200 条、全市场约 1400 只，翻页容易被截断，所以只当兜底。
+    记录每路匹配数到 payload["etf"]["probe"]，出问题时不用翻 Actions 日志。
     """
     hosts = ("push2.eastmoney.com", "82.push2.eastmoney.com", "push2delay.eastmoney.com")
     want = [c for c, _ in ETF_BROAD + ETF_SECTOR]
-    secids = ",".join(("1." if c[0] in "56" else "0.") + c for c in want)
+    probe = {"ulist": 0, "stock": 0, "clist": 0}
     got = {}
-    for h in hosts:  # 1) 一次拿 10 只
+
+    def pull(url):
+        req = urllib.request.Request(url, headers=dict(HDR, Referer="https://quote.eastmoney.com/"))
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8", "ignore"))
+
+    # 1) 一次拿 10 只
+    secids = ",".join(_etf_secid(c) for c in want)
+    for h in hosts:
         try:
-            u = ("https://%s/api/qt/ulist.np/get?secids=%s&fields=f2,f12,f14,f20&fltt=2&invt=2"
-                 % (h, secids))
-            req = urllib.request.Request(u, headers=dict(HDR, Referer="https://quote.eastmoney.com/"))
-            with urllib.request.urlopen(req, timeout=15) as r:
-                j = json.loads(r.read().decode("utf-8", "ignore"))
+            j = pull("https://%s/api/qt/ulist.np/get?ut=%s&secids=%s"
+                     "&fields=f2,f12,f14,f20&fltt=2&invt=2" % (h, _ETF_UT, secids))
             got.update(_etf_rows_map((j.get("data") or {}).get("diff") or []))
         except Exception:  # noqa
             pass
+        probe["ulist"] = len(got)
         if len(got) >= len(want):
+            _ETF_PROBE.clear(); _ETF_PROBE.update(probe)
             return got
-    if len(got) >= 5:
-        return got
-    tmpl = ("https://%s/api/qt/clist/get?po=0&np=1&fltt=2&invt=2"
-            "&fid=f12&fs=b:MK0021&fields=f2,f12,f14,f20&pz=200&pn=%d")
 
-    def page(h, pn):
-        for i in range(2):
+    # 2) 逐只补缺
+    for c in want:
+        if c in got:
+            continue
+        for h in hosts[:2]:
             try:
-                req = urllib.request.Request(
-                    tmpl % (h, pn), headers=dict(HDR, Referer="https://quote.eastmoney.com/"))
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    return json.loads(r.read().decode("utf-8", "ignore"))
+                j = pull("https://%s/api/qt/stock/get?ut=%s&secid=%s"
+                         "&fields=f2,f12,f14,f20&fltt=2&invt=2" % (h, _ETF_UT, _etf_secid(c)))
+                m = _etf_rows_map([j.get("data") or {}])
+                if m:
+                    got.update(m)
+                    break
             except Exception:  # noqa
-                time.sleep(0.8 * (i + 1))
-        return None
+                pass
+            time.sleep(0.15)
+    probe["stock"] = len(got)
+    if len(got) >= len(want):
+        _ETF_PROBE.clear(); _ETF_PROBE.update(probe)
+        return got
 
-    for h in hosts:  # 2) 翻列表兜底
-        j = page(h, 1)
+    # 3) 翻列表兜底（单页上限 200，翻到没有为止）
+    tmpl = ("https://%s/api/qt/clist/get?po=0&np=1&fltt=2&invt=2&fid=f12"
+            "&fs=b:MK0021&fields=f2,f12,f14,f20&pz=200&pn=%d")
+    for h in hosts:
+        try:
+            j = pull(tmpl % (h, 1))
+        except Exception:  # noqa
+            j = None
         if not (j and (j.get("data") or {}).get("diff")):
             continue
-        for pn in range(1, 9):
-            jj = j if pn == 1 else page(h, pn)
-            if not jj:
+        got.update(_etf_rows_map((j.get("data") or {}).get("diff") or []))
+        for pn in range(2, 9):
+            if all(c in got for c in want):
+                break
+            try:
+                jj = pull(tmpl % (h, pn))
+            except Exception:  # noqa
                 continue
             diff = (jj.get("data") or {}).get("diff") or []
             if not diff:
                 break
             got.update(_etf_rows_map(diff))
-            if all(c in got for c in want):
-                break
             time.sleep(0.2)
-        if len(got) >= 5:
+        if len(got) >= 8:
             break
+    probe["clist"] = len(got)
+    _ETF_PROBE.clear(); _ETF_PROBE.update(probe)
     return got
 
 
@@ -737,8 +767,8 @@ def etf_share_block(payload):
     hist = [h for h in (prev.get("hist") or [])
             if isinstance(h, dict) and h.get("d") and (h.get("b") or 0) > 0][-60:]
     sh = _em_etf_shares()
-    if len(sh) < 5:
-        raise RuntimeError(f"ETF 份额只取到 {len(sh)} 只")
+    if len(sh) < 8:
+        raise RuntimeError(f"ETF 份额只取到 {len(sh)} 只 probe={_ETF_PROBE}")
 
     def total(pairs):
         vals, miss = [], []
@@ -765,7 +795,7 @@ def etf_share_block(payload):
 
     return {"asof": d, "broad": round(broad, 1), "sector": round(sector, 1),
             "b5": chg("b", 5), "b20": chg("b", 20), "s5": chg("s", 5), "s20": chg("s", 20),
-            "n": len(hist), "miss": mb + ms, "hist": hist}
+            "n": len(hist), "miss": mb + ms, "hist": hist, "probe": dict(_ETF_PROBE)}
 
 
 def fund_strip(p):
