@@ -731,8 +731,9 @@ def _em_etf_shares():
         _ETF_PROBE.clear(); _ETF_PROBE.update(probe)
         return got
 
-    # 3) 翻列表兜底（单页上限 200，翻到没有为止）
-    tmpl = ("https://%s/api/qt/clist/get?po=0&np=1&fltt=2&invt=2&fid=f12"
+    # 3) 翻列表兜底：按总市值从大到小排，目标 10 只都是大 ETF，前几页必中
+    #    （按代码升序翻页到 300 条就被截断，永远到不了 51/58 开头的代码）
+    tmpl = ("https://%s/api/qt/clist/get?po=1&np=1&fltt=2&invt=2&fid=f20"
             "&fs=b:MK0021&fields=f2,f12,f14,f20&pz=200&pn=%d")
     for h in hosts:
         try:
@@ -742,7 +743,7 @@ def _em_etf_shares():
         if not (j and (j.get("data") or {}).get("diff")):
             continue
         got.update(_etf_rows_map((j.get("data") or {}).get("diff") or []))
-        for pn in range(2, 9):
+        for pn in range(2, 6):
             if all(c in got for c in want):
                 break
             try:
