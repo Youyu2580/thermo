@@ -2,7 +2,7 @@ name: daily-thermo
 
 on:
   schedule:
-    - cron: "35 7-14 * * 1-5"
+    - cron: "45 7 * * 1-5"
   workflow_dispatch:
 
 permissions:
