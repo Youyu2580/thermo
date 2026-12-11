@@ -1,12 +1,9 @@
 name: watchdog
 
-# 兜底：主 workflow 的定时任务如果被 GitHub 延迟或整轮丢掉，
-# 收盘后检查 Pages 上的数据日期，不是今天就重新 dispatch 一次。
+# 兜底工具（仅手动触发）：主 workflow 长时间没更新时手动跑一次。
 # 只在北京时间 15:30–24:00、且今天确实有行情数据时才动作（凌晨/周末/节假日自动跳过）。
+# 2026-12-12 起移除定时触发，日常更新由 Cloudflare Worker 负责。
 on:
-  schedule:
-    # 北京 18:45 / 21:45 / 22:45（UTC 10:45 / 13:45 / 14:45）
-    - cron: "45 13 * * 1-5"
   workflow_dispatch:
 
 permissions:
