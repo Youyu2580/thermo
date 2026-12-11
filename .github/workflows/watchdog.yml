@@ -6,7 +6,7 @@ name: watchdog
 on:
   schedule:
     # 北京 18:45 / 21:45 / 22:45（UTC 10:45 / 13:45 / 14:45）
-    - cron: "45 10,13,14 * * 1-5"
+    - cron: "45 13 * * 1-5"
   workflow_dispatch:
 
 permissions:
