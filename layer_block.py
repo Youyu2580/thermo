@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """三层框架：环境层 / 结构层 / 波动层。
 
 口径约定（2026-12-12 定，写死在代码里，改之前先看 README）：
@@ -200,7 +200,7 @@ def build_env(daily):
         basis_note = f"ERP {erp_w:.2f}pp ≤ p25 {ERP_RICH}"
     else:
         state, cap = "中性", None
-        basis_note = f"ERP {erp_w:.2f}pp 落在 p25~p90 之间，环境层不调整仓位"
+        basis_note = f"ERP {erp_w:.2f}pp 在 p25~p90 之间"
 
     env.update({
         "ok": bool(y10 is not None or dr20 is not None),
@@ -511,7 +511,7 @@ def html(layer, p=None):
         if bear:
             cap_txt += f" → 年线下方实际 ≤{min(cap, 30)}%"
     else:
-        cap_txt = "不调整仓位（按档位）"
+        cap_txt = "上限不调整（按档位）"
     cards.append(
         '<div class="card"><div class="k">环境层 · 能不能出门</div>'
         '<div class="v {c}">{s}<small>{cap} · {note}</small></div></div>'.format(
