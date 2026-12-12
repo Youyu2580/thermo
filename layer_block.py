@@ -179,33 +179,28 @@ def build_env(daily):
     erp_w = round(100.0 / pe_w - y10, 2) if (pe_w and y10) else None
     erp_m = round(100.0 / pe_med - y10, 2) if (pe_med and y10) else None
 
-    # 打分：A 股债性价比（ERP 绝对档，经验阈，未回测）×2 + B 银行资金价格 ×2 - C 外部约束
-    sc, mx = 0, 0
-    if erp_w is not None:
-        mx += 2
-        if erp_w >= 3.5:
-            sc += 2
-        elif erp_w >= 2.0:
-            sc += 1
-    if dr_spread is not None:
-        mx += 2
-        if dr_spread <= -5:
-            sc += 2
-        elif dr_spread <= 5:
-            sc += 1
-    if spread_bp is not None and spread_bp < -180:
-        sc -= 1
-    ratio = (sc / mx) if mx else 0.0
-    if ratio >= 0.85:
-        state, cap = "偏松", 80
-    elif ratio >= 0.55:
-        state, cap = "中性偏松", 70
-    elif ratio >= 0.35:
-        state, cap = "中性", 55
-    elif ratio >= 0.15:
-        state, cap = "偏紧", 35
+    # ===== 2026-12-12 回测结论（2019-01~2026-11，1907 个交易日，中证全指 000985）=====
+    # ①合成一个 0-4 分再线性映射仓位 —— 不成立：分数与未来 20 日收益相关只有 +0.046；
+    #   固定阈值下 20 日均值虽递减（1.19→0.85→0.65→0.38→0.15），但中位数
+    #   (+1.42/−0.08/−1.28/+0.58/+0.04) 与胜率都不单调；换成 3 年滚动分位后排序
+    #   直接反过来（偏紧档 +1.41%、胜率 66%，最松档 −0.43%）。均值是尾部驱动的。
+    # ②唯一有单调性的是 ERP 极端档：最高五分位（≥4.39pp）20 日均值 +2.07%、胜率 60.2%，
+    #   其余四档在 −0.41%~+0.38% 之间乱序。
+    # ③DR007−政策利率历史分布：中位数 +18.1bp，只有 11.9% 的日子 ≤−5bp，
+    #   所以「趴在政策利率上方就是紧」会把 75% 的时间判成紧——固定 ±5bp 不能用。
+    # 结论：环境层只在 ERP 极端档说话，其余一律「不调整」；DR007 / 利差降为描述项。
+    ERP_CHEAP, ERP_RICH = 4.66, 3.05      # 2019-2026 的 p90 / p25
+    if erp_w is None:
+        state, cap, basis_note = "数据不足", None, "ERP 取不到"
+    elif erp_w >= ERP_CHEAP:
+        state, cap = "极端便宜", 80
+        basis_note = f"ERP {erp_w:.2f}pp ≥ p90 {ERP_CHEAP}（20日均值 +2.07%/胜率 60%）"
+    elif erp_w <= ERP_RICH:
+        state, cap = "极端贵", 30
+        basis_note = f"ERP {erp_w:.2f}pp ≤ p25 {ERP_RICH}"
     else:
-        state, cap = "紧", 20
+        state, cap = "中性", None
+        basis_note = f"ERP {erp_w:.2f}pp 落在 p25~p90 之间，环境层不调整仓位"
 
     env.update({
         "ok": bool(y10 is not None or dr20 is not None),
@@ -214,7 +209,8 @@ def build_env(daily):
         "fdr007": fdr007, "fr007": fr007, "dr20": dr20, "policy": pol, "dr_spread": dr_spread,
         "ncd1y": ncd.get("y1"), "ncd_d": ncd.get("d"),
         "pe_w": pe_w, "pe_med": pe_med, "erp_w": erp_w, "erp_m": erp_m,
-        "score": sc, "max": mx, "state": state, "cap": cap,
+        "state": state, "cap": cap, "basis_note": basis_note,
+        "erp_cheap": ERP_CHEAP, "erp_rich": ERP_RICH,
         "n_frr": len(frr),
     })
     return env
@@ -508,19 +504,21 @@ def html(layer, p=None):
 
     cards = []
     cap = env.get("cap")
-    # 环境层给的是「天花板」，不是「该拿多少」。指数在年线下方时，按空仓纪律压到 3 成以下，
-    # 否则首屏会出现「防御档」和「上限 70%」两个打架的读数。
-    if bear and cap:
-        cap_txt = f"上限 {cap}% → 年线下方实际 ≤{min(cap, 30)}%"
+    # 环境层只在 ERP 极端档给上限，其余不调整（回测见 build_env 注释）。
+    # 指数在年线下方时，任何上限再压到 3 成以下，否则首屏出现「防御档」与「上限 70%」打架。
+    if cap:
+        cap_txt = f"上限 {cap}%"
+        if bear:
+            cap_txt += f" → 年线下方实际 ≤{min(cap, 30)}%"
     else:
-        cap_txt = f"仓位上限 {cap}%" if cap else "上限 —"
+        cap_txt = "不调整仓位（按档位）"
     cards.append(
         '<div class="card"><div class="k">环境层 · 能不能出门</div>'
-        '<div class="v {c}">{s}<small>{cap} · 打分 {sc}/{mx}</small></div></div>'.format(
-            c="up" if env.get("state") in ("偏松", "中性偏松") else (
-                "dn" if env.get("state") in ("偏紧", "紧") else "warn"),
+        '<div class="v {c}">{s}<small>{cap} · {note}</small></div></div>'.format(
+            c="up" if env.get("state") == "极端便宜" else (
+                "dn" if env.get("state") == "极端贵" else "warn"),
             s=env.get("state") or "取数失败", cap=cap_txt,
-            sc=env.get("score", "—"), mx=env.get("max", "—")))
+            note=env.get("basis_note") or ""))
     cards.append(
         '<div class="card"><div class="k">结构层 · 往哪一侧靠</div>'
         '<div class="v {c}">{s}<small>有效 {cov} 项 · 同向 {ag} 项</small></div></div>'.format(
@@ -541,7 +539,7 @@ def html(layer, p=None):
         ("美国 10Y", _num(env.get("us10y"), "%.2f%%"), "东财中美国债",
          "只作利差输入"),
         ("中美 10Y 利差", _num(env.get("spread_bp"), "%+.1fbp"), "中国−美国",
-         "−180bp 以下扣 1 分（外部约束强）"),
+         "只作描述：2026-12-11 为 −336bp，回测未见方向性"),
         ("DR007（FDR007 定盘）", _num(env.get("fdr007"), "%.4f%%"), "中国货币网",
          "存款类机构 7 天回购定盘，等价 DR007 定盘版"),
         ("DR007 20 日均", _num(env.get("dr20"), "%.4f%%"), "自算",
@@ -549,10 +547,10 @@ def html(layer, p=None):
         ("政策利率（7天逆回购）", _num(env.get("policy"), "%.2f%%"), "央行",
          "锚变了结论会反，调息后要改 POLICY 表"),
         ("DR007 − 政策利率", _num(env.get("dr_spread"), "%+.1fbp"), "自算",
-         "≤−5bp 松 / ≥+5bp 紧"),
+         "只作描述：历史中位 +18bp、75% 日子在 +5bp 上，固定 ±5bp 不可用"),
         ("同业存单 1Y", _num(env.get("ncd1y"), "%.4f%%"), "中国货币网", "银行负债成本"),
         ("股债性价比 ERP（加权口径）", _num(env.get("erp_w"), "%+.2fpp"),
-         f"1/PE {env.get('pe_w')} − 10Y", "≥3.5pp 松 / 2.0–3.5 中性 / &lt;2.0 紧"),
+         f"1/PE {env.get('pe_w')} − 10Y", "极端便宜 ≥p90 4.66pp / 极端贵 ≤p25 3.05pp（2019-2026 回测标定）"),
         ("股债性价比 ERP（中位口径）", _num(env.get("erp_m"), "%+.2fpp"),
          f"1/PE {env.get('pe_med')} − 10Y", "两个口径会打架，差 >2pp 说明盈利集中在大票"),
     ]
@@ -629,6 +627,9 @@ def html(layer, p=None):
         '广度 / 额价差 / 阿姆士同源于一张 2×2 表（涨家数·跌家数·涨额·跌额），'
         '三个读数只算一项证据；结构层的汇金季度持仓与 ETF 份额也只算一维。'
         '期权 PCR 目前是<b>中金所股指期权</b>（IO/HO/MO），ETF 期权（300/500）待接上交所接口。'
+        '环境层只在 ERP 极端档给仓位上限：把三组数合成一个分数再线性映射仓位，'
+        '回测（2019-01~2026-11，1907 个交易日，中证全指）不支持——分数与未来 20 日收益相关 +0.05，'
+        '固定阈值下均值虽递减但中位数/胜率不单调，换 3 年滚动分位后排序直接反过来。'
         '</div></div></details>'
     )
     return head + detail
