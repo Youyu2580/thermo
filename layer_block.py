@@ -482,6 +482,23 @@ def build(payload):
         layer["vol"] = build_vol(payload)
     except Exception as e:  # noqa
         layer["vol"] = {"ok": False, "err": f"{type(e).__name__}: {e}"[:200]}
+    # 每日读数存档：一个月后要回答「这三层到底有没有用」，没有历史读数就没法对账。
+    # 只存一行/天，不参与任何计算（etf.hist / daily.vh 同一个套路）。
+    try:
+        h = [x for x in (_prev().get("layer") or {}).get("hist") or []
+             if isinstance(x, dict) and x.get("d")]
+        d0 = payload.get("date")
+        if d0 and (not h or h[-1].get("d") != d0):
+            en = layer.get("env") or {}
+            st = layer.get("struct") or {}
+            vo = layer.get("vol") or {}
+            h.append({"d": d0, "px": _f(payload.get("px")), "pe300": st.get("pe300"),
+                      "e": en.get("state"), "cap": en.get("cap"), "erp": en.get("erp_w"),
+                      "s": st.get("verdict"), "cov": st.get("cover"), "ag": st.get("agree"),
+                      "v": vo.get("state"), "b": vo.get("breadth"), "sp": vo.get("spread")})
+        layer["hist"] = h[-400:]
+    except Exception as e:  # noqa
+        layer["hist_err"] = f"{type(e).__name__}"
     return layer
 
 
