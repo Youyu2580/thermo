@@ -21,6 +21,11 @@ try:
 except Exception:  # noqa
     nine_block = None
 
+try:
+    import layer_block
+except Exception:  # noqa
+    layer_block = None
+
 # 新浪当日快照：只用来拿「最近交易日」和「当日成交额」，
 # 给中证官网的日线补最后一根（中证官网要等当晚才出当日数据）。
 SNAP = {"000300": "sh000300", "000922": "sh000922", "000985": "sh000985"}
@@ -559,6 +564,22 @@ def main():
             prev["err"] = f"{type(e).__name__}: {e}"[:200]
             payload["etf"] = prev
             print("[warn] ETF 份额沿用上次数据")
+    # 三层放在最后：它要读 daily(pe/广度) + etf(b20) + basis(ann)，三个都得先跑完
+    if layer_block:
+        try:
+            payload["layer"] = layer_block.build(payload)
+            _L = payload["layer"]
+            print(f"[info] 三层 环境={(_L.get('env') or {}).get('state')} "
+                  f"结构={(_L.get('struct') or {}).get('verdict')} "
+                  f"波动={(_L.get('vol') or {}).get('state')}")
+        except Exception as e:  # noqa
+            print(f"[warn] 三层取数失败: {e}")
+            prev = dict(prev_payload().get("layer") or {})
+            if prev.get("env") or prev.get("struct"):
+                prev["stale"] = True
+                prev["err"] = f"{type(e).__name__}: {e}"[:200]
+                payload["layer"] = prev
+                print("[warn] 三层沿用上次数据")
     with open("site/data.json", "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
 
@@ -908,6 +929,15 @@ def render(p):
         nine_html = nine_block.html(p.get("nine") or {}) if nine_block else ""
     except Exception:
         nine_html = ""
+    try:
+        layer_html = layer_block.html(p.get("layer") or {}, p) if layer_block else ""
+    except Exception:
+        layer_html = ""
+    ll = p.get("layer") or {}
+    if ll.get("stale"):
+        layer_html = ('<div class="alert">⚠ 三层读数沿用上次（'
+                      + str(ll.get("err") or "今天没取到") + '）——环境/结构/波动三个格子是旧值。</div>'
+                      + layer_html)
     # 数据日期 ≠ 最近交易日 → 页首红条。宁可刺眼，也别让人拿着昨天的结论做今天的决定。
     md = p.get("market_date") or ""
     lag_html = ""
@@ -1041,6 +1071,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
   <div class="regime">{p['regime']} · {label}</div>
   <div class="verdict">沪深300 {p['px']}（{p['above200']:+.1f}% vs 200日线）· 红利/300 比值{'站上' if p['rs_above'] else '跌破'} 60日线 {breadth_flag(p)}</div>
 </div>
+{layer_html}
 {fund_strip(p)}
     {daily_html}{bear_box}
 {cards_html}
@@ -1060,7 +1091,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 </div></details>
 {vchart}
 {basis_fold}
-<div class="foot">口径：量能分位=20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接。数据源：中证指数官网、新浪期货、东方财富。{p['src_note']}</div>
+<div class="foot">口径：量能分位=20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接；三层框架见上方明细（环境管仓位、结构管方向、波动管当天真假）。数据源：中证指数官网、新浪期货、东方财富、中国货币网（FDR007/同业存单）、中金所（股指期权）、腾讯（恒指）。{p['src_note']}</div>
 </div></body></html>"""
 
 
