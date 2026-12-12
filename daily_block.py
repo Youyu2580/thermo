@@ -407,6 +407,18 @@ def build(md=None):
             d["pe_n"] = len(good)
         if pairs:
             d["mktcap_yi"] = round(sum(mc for mc, _ in pairs) / 1e4, 0)
+        # 自建「每日广度档案」：波动层现在不可回测，因为公开源只给当天快照。
+        # 从今天起每天存一行（广度/涨额占比/额价差/TRIN/涨停跌停），几个月后才有样本可测。
+        try:
+            vh = [h for h in (_prev_json().get("daily") or {}).get("vh") or []
+                  if isinstance(h, dict) and h.get("d")]
+            if not vh or vh[-1].get("d") != d.get("date"):
+                vh.append({"d": d.get("date"), "b": d.get("breadth"),
+                           "au": d.get("amt_up_ratio"), "sp": d.get("spread"),
+                           "t": d.get("trin"), "zt": lu, "dt": ld})
+            d["vh"] = vh[-500:]
+        except Exception as e:  # noqa
+            d["err_vh"] = f"{type(e).__name__}"
         d["tiers"] = [{"name": nm, "n": tstat[nm][1], "up_ratio": round(tstat[nm][0] / tstat[nm][1] * 100, 1)}
                       for nm, _, _ in tiers if tstat[nm][1] > 0]
         d["med"] = round(sorted([_num(r.get("changepercent")) for r in rows
