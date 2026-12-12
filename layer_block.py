@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """三层框架：环境层 / 结构层 / 波动层。
 
 口径约定（2026-12-12 定，写死在代码里，改之前先看 README）：
@@ -323,10 +323,17 @@ def build_struct(payload):
                      "counted": False, "n": f"分位待积累（{len(hist)}/60 日）· 不计数"})
     # 2 国家队 / 被动资金（汇金季度持仓与 ETF 份额合并成一维）
     b20 = st["etf_b20"]
+    b5 = _f(etf.get("b5"))
     if b20 is not None:
-        s = "偏强" if b20 > 0.5 else ("偏弱" if b20 < -0.5 else "中性")
-        dims.append({"k": "被动资金（宽基ETF份额）", "v": f"{b20:+.1f}% / 20日", "s": s,
-                     "n": f"宽基合计 {etf.get('broad')} 亿份"})
+        bval, bwin = b20, "20日"
+    elif b5 is not None:
+        bval, bwin = b5, "5日（20日待攒）"
+    else:
+        bval, bwin = None, None
+    if bval is not None:
+        s = "偏强" if bval > 0.5 else ("偏弱" if bval < -0.5 else "中性")
+        dims.append({"k": "被动资金（宽基ETF份额）", "v": f"{bval:+.1f}% / {bwin}", "s": s,
+                     "n": f"宽基合计 {etf.get('broad')} 亿份 · 全表 {((etf.get('probe') or {}).get('sina') or '—')} 只"})
     # 3 对冲需求（IF 年化基差）：basis.ann =(期货−现货)/现货，负=贴水。
     #    贴水越深=期货端越弱、套保盘愿付成本越高 → 偏弱。
     ann = st["basis_ann"]
@@ -569,7 +576,7 @@ def html(layer, p=None):
                         else f"待积累 {st.get('hist_n') or 0}/60 日"),
          "自建序列，60 日后切换为估值维度的主判据"),
         ("被动资金（宽基ETF份额）", ("取数失败" if st.get("etf_b20") is None else f"{st.get('etf_b20'):+.1f}% / 20日"),
-         "东财 push2；失败时这一维不计入结构层"),
+         "新浪 ETF 全表（份额=总市值÷价格）；缺码或失败时这一维不计入"),
         ("总市值/GDP", _num(st.get("buffett"), "%.1f%%"),
          f"市值 {st.get('mktcap_yi')} 亿 / GDP {st.get('gdp_yi')} 亿"),
     ]
