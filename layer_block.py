@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """三层框架：环境层 / 结构层 / 波动层。
 
 口径约定（2026-12-12 定，写死在代码里，改之前先看 README）：
@@ -304,15 +304,23 @@ def build_struct(payload):
         st["hsi_above60"] = px > st["hsi_ma60"]
 
     dims = []
-    # 1 估值
-    if pm:
-        if pct is None:
-            dims.append({"k": "估值（全A中位PE）", "v": f"{pm:.1f} 倍", "s": "中性",
-                         "n": f"分位待积累（{len(hist)}/60 日）"})
-        else:
-            s = "偏弱" if pct >= 70 else ("偏强" if pct <= 30 else "中性")
-            dims.append({"k": "估值（全A中位PE）", "v": f"{pm:.1f} 倍", "s": s,
-                         "n": f"自建 {len(hist)} 日分位 {pct:.0f}%；加权 PE {st['pe_w']}"})
+    # 1 估值：优先用自建「中位 PE 分位」（普通股票贵不贵）；攒够 60 日之前，
+    #    用中证全指的加权 PE 分位兜底——它会被大票压低，所以必须标出来是兜底。
+    vpct = _f(val.get("pct"))
+    if pct is not None:
+        pct_use, pct_tag, pct_n = pct, "中位PE分位", f"自建 {len(hist)} 日"
+    elif vpct is not None:
+        pct_use, pct_tag, pct_n = vpct, "加权PE分位·兜底", "中证全指 2017至今"
+    else:
+        pct_use, pct_tag, pct_n = None, "", ""
+    st["pe_pct_use"], st["pe_pct_tag"] = pct_use, pct_tag
+    if pm and pct_use is not None:
+        s = "偏弱" if pct_use >= 70 else ("偏强" if pct_use <= 30 else "中性")
+        dims.append({"k": "估值（" + pct_tag + "）", "v": f"{pm:.1f} 倍", "s": s,
+                     "n": f"{pct_n} 分位 {pct_use:.0f}%；加权 PE {st['pe_w']}，中位 {pm}"})
+    elif pm:
+        dims.append({"k": "估值（全A中位PE）", "v": f"{pm:.1f} 倍", "s": "中性",
+                     "counted": False, "n": f"分位待积累（{len(hist)}/60 日）· 不计数"})
     # 2 国家队 / 被动资金（汇金季度持仓与 ETF 份额合并成一维）
     b20 = st["etf_b20"]
     if b20 is not None:
@@ -334,11 +342,13 @@ def build_struct(payload):
                      "n": f"{'站上' if st['hsi_above60'] else '跌破'} 60 日线 · 同步指标，不领先"})
 
     st["dims"] = dims
-    strong = sum(1 for x in dims if x["s"] == "偏强")
-    weak = sum(1 for x in dims if x["s"] == "偏弱")
-    cover = len(dims)
+    live = [x for x in dims if x.get("counted", True)]
+    strong = sum(1 for x in live if x["s"] == "偏强")
+    weak = sum(1 for x in live if x["s"] == "偏弱")
+    cover = len(live)
     agree = max(strong, weak)
     st["cover"], st["agree"] = cover, agree
+    st["cover_all"] = len(dims)
     st["n_strong"], st["n_weak"] = strong, weak
     if cover < 3:
         st["verdict"] = "覆盖不足·只观察"
@@ -547,7 +557,8 @@ def html(layer, p=None):
     # 结构层明细
     dim_html = "".join(
         f'<tr><td>{x["k"]}</td><td>{x["v"]}</td>'
-        f'<td class="{"up" if x["s"]=="偏强" else ("dn" if x["s"]=="偏弱" else "warn")}">{x["s"]}</td>'
+        f'<td class="{"up" if x["s"]=="偏强" else ("dn" if x["s"]=="偏弱" else "warn")}">'
+        f'{x["s"]}{"" if x.get("counted", True) else "（不计数）"}</td>'
         f'<td class="dim">{x.get("n","")}</td></tr>'
         for x in st.get("dims") or [])
     st_extra = [
@@ -556,7 +567,9 @@ def html(layer, p=None):
         ("沪深300 PE", _num(st.get("pe300"), "%.2f"), "加权指数口径"),
         ("中位 PE 分位", (_num(st.get("pe_pct"), "%.0f%%") if st.get("pe_pct") is not None
                         else f"待积累 {st.get('hist_n') or 0}/60 日"),
-         "自建序列，60 日后才出分位"),
+         "自建序列，60 日后切换为估值维度的主判据"),
+        ("被动资金（宽基ETF份额）", ("取数失败" if st.get("etf_b20") is None else f"{st.get('etf_b20'):+.1f}% / 20日"),
+         "东财 push2；失败时这一维不计入结构层"),
         ("总市值/GDP", _num(st.get("buffett"), "%.1f%%"),
          f"市值 {st.get('mktcap_yi')} 亿 / GDP {st.get('gdp_yi')} 亿"),
     ]
