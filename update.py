@@ -783,12 +783,63 @@ def _em_etf_shares():
     return got
 
 
+def _sina_etf_shares():
+    """新浪 ETF 全表 → 份额 = 总市值 ÷ 价格。
+
+    2026-12-12 起改用新浪：东财 push2 的 ulist/stock/clist 三路在云端也是全 0
+    （Actions 里 probe 全是 0），而新浪 Market_Center 的 etf_hq_fund 节点本地和
+    云端都能拿到 mktcap（万元）与 trade。口径不变：份额是「份额」不是成交额。
+    """
+    got = {}
+    tmpl = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            "Market_Center.getHQNodeData?page=%d&num=100&sort=symbol&asc=1&node=etf_hq_fund")
+    for page in range(1, 21):
+        rows = None
+        for _attempt in range(3):
+            try:
+                req = urllib.request.Request(tmpl % page, headers=dict(HDR, Referer="https://finance.sina.com.cn/"))
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    rows = json.loads(r.read().decode("gbk", "ignore"))
+                break
+            except Exception as e:  # noqa
+                print(f"[warn] 新浪 ETF 第 {page} 页第 {_attempt + 1} 次失败: {e}")
+                time.sleep(1.2)
+        if rows is None:
+            continue          # 单页失败不 break：后面的页仍有效，缺的码由调用方校验
+        if not rows:
+            break
+        for x in rows or []:
+            try:
+                code = str(x.get("code") or "")
+                px = float(x.get("trade") or 0)
+                mc = float(x.get("mktcap") or 0)   # 万元
+            except (TypeError, ValueError):
+                continue
+            if code and px > 0 and mc > 0:
+                got[code] = mc / 1e4 / px          # 亿元 ÷ 元 = 亿份
+    _ETF_PROBE.clear()
+    _ETF_PROBE.update({"sina": len(got)})
+    return got
+
+
 def etf_share_block(payload):
     """宽基/行业 ETF 份额 + 自建 20 日变化（云端每天跑，历史自然攒出来，不从外部回补）。"""
     prev = (prev_payload().get("etf") or {})
-    hist = [h for h in (prev.get("hist") or [])
-            if isinstance(h, dict) and h.get("d") and (h.get("b") or 0) > 0][-60:]
-    sh = _em_etf_shares()
+    # 换源（2026-12-12 东财→新浪）后旧 hist 的单位/匹配口径不一样，必须清空重攒，
+    # 否则 20 日变化会拿「新浪全量」比「东财残缺值」，出个假数字。
+    SRC = "sina"
+    hist = [] if (prev.get("src") != SRC) else [
+        h for h in (prev.get("hist") or [])
+        if isinstance(h, dict) and h.get("d") and (h.get("b") or 0) > 0][-60:]
+    sh = _sina_etf_shares()
+    if len(sh) < 8:
+        print(f"[warn] 新浪 ETF 份额不足（{len(sh)} 只），回退东财 push2")
+        sh = _em_etf_shares()
+    missing = [n for s, n in ETF_BROAD + ETF_SECTOR if s.split(".")[1] not in sh]
+    if missing:
+        # 缺一只就整块不算：宁可沿用上次，也不把「少一只的合计」写进 hist，
+        # 否则 20 日变化会拿残缺合计比完整合计算，那是假信号。
+        raise RuntimeError(f"ETF 份额缺 {len(missing)} 只（{','.join(missing[:4])}）probe={_ETF_PROBE}")
     if len(sh) < 8:
         raise RuntimeError(f"ETF 份额只取到 {len(sh)} 只 probe={_ETF_PROBE}")
 
@@ -815,7 +866,7 @@ def etf_share_block(payload):
             return None
         return round((hist[-1][key] / hist[-1 - n][key] - 1) * 100, 2)
 
-    return {"asof": d, "broad": round(broad, 1), "sector": round(sector, 1),
+    return {"asof": d, "src": SRC, "broad": round(broad, 1), "sector": round(sector, 1),
             "b5": chg("b", 5), "b20": chg("b", 20), "s5": chg("s", 5), "s20": chg("s", 20),
             "n": len(hist), "miss": mb + ms, "hist": hist, "probe": dict(_ETF_PROBE)}
 
