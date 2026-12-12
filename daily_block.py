@@ -362,6 +362,51 @@ def build(md=None):
         if amts:
             k = max(1, int(len(amts) * 0.05))
             d["conc"] = round(sum(amts[:k]) / sum(amts) * 100, 1)
+        # 波动层：涨侧成交额占比 / 额价差 / 阿姆士(TRIN)
+        # 三个数同源于同一张 2x2 表（涨家数·跌家数·涨额·跌额），自由度只有 2，
+        # 所以页面上放在一起看、计数只算一项。
+        a_up = 0.0
+        a_dn = 0.0
+        fl = 0
+        for r in rows:
+            pct = _num(r.get("changepercent"))
+            amt = _num(r.get("amount"))
+            if pct is None or not amt or amt <= 0:
+                continue
+            if pct > 0:
+                a_up += amt
+            elif pct < 0:
+                a_dn += amt
+            else:
+                fl += 1
+        # 广度按口播原口径：上涨家数 / 全部交易家数（平盘算在分母里，停牌剔除）
+        d["flat"] = fl
+        tot = up + dn + fl
+        if tot:
+            d["breadth"] = round(up / tot * 100, 2)
+        if a_up > 0 and a_dn > 0:
+            d["amt_up_ratio"] = round(a_up / (a_up + a_dn) * 100, 2)
+            if d.get("breadth") is not None:
+                d["spread"] = round(d["amt_up_ratio"] - d["breadth"], 2)
+            if up and dn:
+                d["trin"] = round((up / dn) / (a_up / a_dn), 3)
+        # 估值口径：加权 PE = 总市值/总净利润；中位 PE = 逐只取中位数。
+        # 全 A 等权「算术均值」会被 0 附近的正 PE 污染（实测 82 倍 vs 中位 34 倍），不用。
+        pairs = []
+        for r in rows:
+            mc = _num(r.get("mktcap"))
+            if mc and mc > 0:
+                pairs.append((mc, _num(r.get("per"))))
+        good = [(mc, pe) for mc, pe in pairs if pe and pe > 0]
+        if good:
+            den = sum(mc / pe for mc, pe in good)
+            if den > 0:
+                d["pe_w"] = round(sum(mc for mc, _ in good) / den, 2)
+            pv = sorted(pe for _, pe in good)
+            d["pe_med"] = round(pv[len(pv) // 2], 2)
+            d["pe_n"] = len(good)
+        if pairs:
+            d["mktcap_yi"] = round(sum(mc for mc, _ in pairs) / 1e4, 0)
         d["tiers"] = [{"name": nm, "n": tstat[nm][1], "up_ratio": round(tstat[nm][0] / tstat[nm][1] * 100, 1)}
                       for nm, _, _ in tiers if tstat[nm][1] > 0]
         d["med"] = round(sorted([_num(r.get("changepercent")) for r in rows
@@ -411,7 +456,9 @@ def html(d):
         return ('<h2>每日体检 · 白话版</h2><div class="chk">'
                 '<div class="n">今天数据没取到（休市或接口异常），明天再看。</div></div>')
 
-    ur = d.get("up_ratio") or 0
+    # 口径统一：页面所有「在涨%」都用「含平盘」的广度（与波动层同一个数），
+    # 否则同一页会出现 54% 和 52% 两个「在涨」，看着像自相矛盾。
+    ur = d.get("breadth") if d.get("breadth") is not None else (d.get("up_ratio") or 0)
     m20 = (d.get("ma20") or {}).get("pct")
     if m20 is not None:
         lv, wx, act = GRID[(_tier_m(m20), _tier_w(ur))]
