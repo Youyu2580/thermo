@@ -120,19 +120,29 @@ def stat(rows):
 
 
 def _flow_yi(secid):
-    """东财大盘资金流：主力净流入（元）-> 亿元。接口只回最新一行，够用。"""
-    u = ("https://push2.eastmoney.com/api/qt/stock/fflow/kline/get?"
-         f"lmt=0&klt=101&secid={secid}"
+    """东财大盘资金流：主力净流入（元）-> (亿元, 日期)。
+
+    2026-12-16：优先 push2his（云端可用、返回完整历史），push2 降为备用。
+    旧版只走 push2，云端失败后“流”一直显示 —；本地同接口是能取到的。
+    """
+    path = "/api/qt/stock/fflow/kline/get?"
+    q = (f"lmt=0&klt=101&secid={secid}"
          "&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65")
-    j = json.loads(_get(u, "https://data.eastmoney.com/zjlx/dpzjlx.html", timeout=15))
-    ks = ((j.get("data") or {}).get("klines") or [])
-    if not ks:
-        return None
-    parts = str(ks[-1]).split(",")
-    if len(parts) < 6:
-        return None
-    # 字段：日期, 主力, 小单, 中单, 大单, 超大单（主力=大单+超大单）
-    return float(parts[1]) / 1e8
+    for host in ("https://push2his.eastmoney.com", "https://push2.eastmoney.com"):
+        try:
+            j = json.loads(_get(host + path + q,
+                                "https://data.eastmoney.com/zjlx/dpzjlx.html", timeout=15))
+            ks = ((j.get("data") or {}).get("klines") or [])
+            if not ks:
+                continue
+            parts = str(ks[-1]).split(",")
+            if len(parts) < 6:
+                continue
+            # 字段：日期, 主力, 小单, 中单, 大单, 超大单（主力=大单+超大单）
+            return float(parts[1]) / 1e8, parts[0]
+        except Exception:
+            continue
+    return None, None
 
 
 def _prev_payload():
@@ -205,25 +215,29 @@ def build(payload):
     if "hs300" not in idx:
         raise RuntimeError("沪深300 行情取不到，九流派跳过")
 
-    # 资金流：沪市 + 深市（东财大盘口径）
+    # 资金流：沪市 + 深市（东财大盘口径）。必须两条都是今天，否则不冒充今天。
     flow = None
     try:
-        hf, sf = _flow_yi("1.000001"), _flow_yi("0.399001")
-        if hf is not None and sf is not None:
+        hf, hfd = _flow_yi("1.000001")
+        sf, sfd = _flow_yi("0.399001")
+        if hf is not None and sf is not None and hfd == d and sfd == d:
             flow = hf + sf
     except Exception:
         flow = None
 
-    # 成交额：daily_block 的沪深 A 股合计（亿元）。只有上一版是更早的交易日才做日环比；
-    # 同一天手动重跑时 Pages 已经是今天的数据，再比就是自己比自己（0 亿、1.00 倍）。
+    # 成交额：daily_block 的沪深 A 股合计（亿元）。优先从 amt_hist 里找上一个交易日，
+    # 这样同一天 15:45/18:45 重跑后仍能算出全市场成交额日环比（旧版只看上一版，重跑就丢）。
     amt = daily.get("amt")
     prev = _prev_payload()
     prev_daily = prev.get("daily") or {}
-    prev_amt = prev_daily.get("amt")
-    # 用「成交额自己那一天」判断，而不是整页的 date：11-20 那版 date=11-19 但 amt 是 11-20 的，
-    # 拿 page date 比会算出一条假的「+0 亿、环比 1.00」。
-    prev_date = prev_daily.get("date") or prev.get("date")
-    if amt and prev_amt and prev_date and prev_date != d:
+    hist = prev_daily.get("amt_hist") or []
+    prev_rows = [h for h in hist if h.get("d") and h["d"] < d and h.get("amt")]
+    if prev_rows:
+        prev_amt, prev_date = prev_rows[-1]["amt"], prev_rows[-1]["d"]
+    else:
+        prev_amt = prev_daily.get("amt")
+        prev_date = prev_daily.get("date") or prev.get("date")
+    if amt and prev_amt and prev_date and prev_date < d:
         amt_ratio = amt / prev_amt
         d_amt = amt - prev_amt
     else:
@@ -294,19 +308,20 @@ def build(payload):
     parts = []
     if amt:
         if d_amt is not None:
-            parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），{_yi(d_amt)}，环比 {amt_ratio:.2f}")
+            parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），较 {prev_date} 的 "
+                         f"{prev_amt:.0f} 亿 {_yi(d_amt)}（{amt_ratio:.2f}）")
         elif today.get("amt_ratio") is not None:
             parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），沪深300 成交额/20日均 {today['amt_ratio']:.2f}")
         else:
             parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所）")
     if vol_pct is not None:
-        parts.append(f"20 日量能分位 {vol_pct}%")
+        parts.append(f"沪深300 20 日量能分位 {vol_pct}%")
     if flow is not None:
         parts.append(f"东财口径主力 {_yi(flow)}")
     if y10:
         parts.append(f"10Y 国债 {y10:.2f}%（5 日 {bp:+.0f}bp）" if bp is not None else f"10Y 国债 {y10:.2f}%")
     if ifr.get("rate") is not None:
-        parts.append(f"IF 基差 {ifr['rate']:+.2f}%（{ifr.get('pct', '—')}% 分位）")
+        parts.append(f"IF 基差 {ifr['rate']:+.2f}%（年化分位 {ifr.get('pct', '—')}%）")
     facts = "；".join(parts) if parts else "成交额 / 利率 / 基差均未取到"
     if flow is not None and flow < 0 and vol_ratio is not None and vol_ratio < 1:
         act, note = "防御/控仓", "缩量 + 主力净流出，先控仓等放量"
@@ -356,12 +371,13 @@ def build(payload):
 
     # F 游资短线：涨跌停 + 赚钱效应
     lu, ld = daily.get("lu"), daily.get("ld")
+    breadth = daily.get("breadth")
     facts = (f"涨停 {lu if lu is not None else '—'} 家、跌停 {ld if ld is not None else '—'} 家（均不含 ST）；"
-             f"全市场涨 {daily.get('up', '—')} / 跌 {daily.get('dn', '—')}"
-             f"（涨家占比 {daily.get('up_ratio', '—')}%），中位 {_p(daily.get('med'))}")
+             f"全市场涨 {daily.get('up', '—')} / 跌 {daily.get('dn', '—')} / 平 {daily.get('flat', '—')}"
+             f"（广度 {breadth if breadth is not None else '—'}%，含平盘），中位 {_p(daily.get('med'))}")
     if lu is not None and ld is not None and ld > lu:
         act, note = "局部参与/控仓", "跌停多于涨停，容错低"
-    elif lu is not None and lu >= 40 and (daily.get("up_ratio") or 0) >= 55:
+    elif lu is not None and lu >= 40 and (breadth or 0) >= 55:
         act, note = "可参与", "涨停扩散、赚钱效应回升"
     else:
         act, note = "观望", "题材分化，等赚钱效应确认"
@@ -451,7 +467,7 @@ def build(payload):
 
     macro_bits = []
     if vol_pct is not None:
-        macro_bits.append(f"量能分位 {vol_pct}%")
+        macro_bits.append(f"沪深300量能分位 {vol_pct}%")
     if flow is not None:
         macro_bits.append(f"主力 {flow:+.0f} 亿")
     if ifr.get("rate") is not None:
@@ -503,8 +519,8 @@ def html(d):
 <tbody>{tr}</tbody></table></div>
 <details class="nine-legend"><summary>九派各看什么（口径说明）</summary>
 <div class="sub">A 价值：红利/金融/消费的相对强弱与 60 日线；B 成长：科创50/创业板/中证1000 的内部分化；
-C 宏观：成交额、量能分位、主力资金、国债、IF 基差；D 技术：上证日内位置与均线；E 机构：消费+金融+龙头；
+C 宏观：成交额、沪深300 量能分位、主力资金、国债、IF 基差；D 技术：上证日内位置与均线；E 机构：消费+金融+龙头；
 F 游资：涨停/跌停与赚钱效应；G 量化：价值−成长价差、大小盘价差、PE 分位；H 科技：芯片/信息技术+龙头（板块代理，非 CEO 评委）；
 I 卡位：大小盘涨家差、成交集中度、60 日位置（大盘版代理；原版 I 派是 Serenity 的 AI 供应链卡位）。</div></details>
-<div class="sub">口径：涨跌停按板分层（主板 10% / 双创 20% / 北交所 30%），统计不含 ST（5% 板另算）；「涨家占比」不含平盘；成交额为全 A 合计（含北交所）；
-基差为主力合约、分位窗口 250 日；动作倾向是规则映射，不是预测。流派框架源自 {NINE_META['uzi']} → {NINE_META['wb']}（{NINE_META['ver']}）→ 本页（无评委，九派规则化；共识 {NINE_META['consensus']}，阈值 {NINE_META['thresholds']}）。数据源：腾讯行情 / 东财资金流 / 新浪快照 / 中证指数 / 中债。生成 {d.get('ts', '')}</div>"""
+<div class="sub">口径：涨跌停按精确涨停价（主板 10% / 双创 20% / 北交所 30%，昨收四舍五入到 0.01），统计不含 ST（5% 板另算）；「广度」=上涨/全部交易家数（含平盘）；成交额为全 A 合计（含北交所）；
+基差为主力合约、分位为年化基差分位（250 日窗口）；动作倾向是规则映射，不是预测。流派框架源自 {NINE_META['uzi']} → {NINE_META['wb']}（{NINE_META['ver']}）→ 本页（无评委，九派规则化；共识 {NINE_META['consensus']}，阈值 {NINE_META['thresholds']}）。数据源：腾讯行情 / 东财资金流 / 新浪快照 / 中证指数 / 中债。生成 {d.get('ts', '')}</div>"""
