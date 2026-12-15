@@ -331,6 +331,11 @@ def main():
     # 价格序列统一走腾讯（15:00 后即有 T 日收盘），成交额另走「中证官网日线 + 新浪当日快照」
     # 最近交易日（快照口径）先定下来：价格源要拿到这一天，拿不到就让位给下一个源
     mdate = market_date()
+    # 2026-12-16：未收盘不写“收盘”页。12-15 11:59 的旧 schedule 曾把盘中快照
+    # 写成收盘版并污染 vh/layer.hist；这里直接跳过，等 15:05 后那趟。
+    if mdate and not after_close(mdate):
+        print("未收盘（%s），本轮跳过，保留上一版；15:05 后再跑。" % mdate)
+        return
     for k, (code, name) in IDX.items():
         data[k] = fetch_kline(code, 520, want=mdate)
     hs, dv, al = data["hs300"], data["div"], data["all"]
@@ -540,20 +545,45 @@ def main():
                 prev["err"] = f"{type(e).__name__}: {e}"[:300]
                 payload["basis"] = prev
                 print("[warn] 期指基差沿用上次数据")
+    daily_stale = False
     if daily_block:
+        dd = None
         try:
-            payload["daily"] = daily_block.build(mdate)
+            dd = daily_block.build(mdate)
         except Exception as e:  # noqa
             print(f"[warn] 每日体检取数失败: {e}")
+        if dd and dd.get("ok"):
+            payload["daily"] = dd
+        else:
+            prev = dict(prev_payload().get("daily") or {})
+            if prev:
+                prev["stale"] = True
+                prev["err"] = (str((dd or {}).get("err") or "build 返回 ok=false"))[:200]
+                payload["daily"] = prev
+                daily_stale = True
+                print("[warn] 每日体检取数失败，沿用上次")
+            elif dd:
+                payload["daily"] = dd
     if nine_block:
-        try:
-            payload["nine"] = nine_block.build(payload)
-        except Exception as e:  # noqa
-            print(f"[warn] 九流派取数失败: {e}")
-            prev = (prev_payload().get("nine") or {})
+        if daily_stale:
+            prev = dict(prev_payload().get("nine") or {})
             if prev.get("rows"):
+                prev["stale"] = True
+                prev["err"] = "daily 沿用上次"
                 payload["nine"] = prev
-                print("[warn] 九流派沿用上次数据")
+                print("[warn] 九流派沿用上次（daily 未更新）")
+        else:
+            try:
+                payload["nine"] = nine_block.build(payload)
+            except Exception as e:  # noqa
+                print(f"[warn] 九流派取数失败: {e}")
+                prev = (prev_payload().get("nine") or {})
+                if prev.get("rows"):
+                    prev = dict(prev)
+                    prev["stale"] = True
+                    prev["err"] = f"{type(e).__name__}: {e}"[:200]
+                    payload["nine"] = prev
+                    print("[warn] 九流派沿用上次数据")
     try:
         payload["etf"] = etf_share_block(payload)
     except Exception as e:  # noqa
@@ -566,20 +596,30 @@ def main():
             print("[warn] ETF 份额沿用上次数据")
     # 三层放在最后：它要读 daily(pe/广度) + etf(b20) + basis(ann)，三个都得先跑完
     if layer_block:
-        try:
-            payload["layer"] = layer_block.build(payload)
-            _L = payload["layer"]
-            print(f"[info] 三层 环境={(_L.get('env') or {}).get('state')} "
-                  f"结构={(_L.get('struct') or {}).get('verdict')} "
-                  f"波动={(_L.get('vol') or {}).get('state')}")
-        except Exception as e:  # noqa
-            print(f"[warn] 三层取数失败: {e}")
+        if daily_stale:
             prev = dict(prev_payload().get("layer") or {})
             if prev.get("env") or prev.get("struct"):
                 prev["stale"] = True
-                prev["err"] = f"{type(e).__name__}: {e}"[:200]
+                prev["err"] = "daily 沿用上次"
                 payload["layer"] = prev
-                print("[warn] 三层沿用上次数据")
+                print("[warn] 三层沿用上次（daily 未更新）")
+        else:
+            try:
+                payload["layer"] = layer_block.build(payload)
+                _L = payload["layer"]
+                print(f"[info] 三层 环境={(_L.get('env') or {}).get('state')} "
+                      f"结构={(_L.get('struct') or {}).get('verdict')} "
+                      f"波动={(_L.get('vol') or {}).get('state')}")
+            except Exception as e:  # noqa
+                print(f"[warn] 三层取数失败: {e}")
+                prev = dict(prev_payload().get("layer") or {})
+                if prev.get("env") or prev.get("struct"):
+                    prev["stale"] = True
+                    prev["err"] = f"{type(e).__name__}: {e}"[:200]
+                    payload["layer"] = prev
+                    print("[warn] 三层沿用上次数据")
+    # 2026-12-16：顶层生成时间放最后再写，避免页面顶端 18:46、各块 18:50 两个时间。
+    payload["updated"] = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
     with open("site/data.json", "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
 
@@ -622,10 +662,9 @@ def top_cards(p):
     s5 = p.get("share_5d")
     share_5d = f"{s5:+.1f}%" if s5 is not None else "—"
     if pe:
-        coef = 0.5 if pct >= 80 else (0.75 if pct >= 60 else (1.25 if pct <= 20 else 1.0))
         pe_asof = f" · 截至 {v['asof']}" if v.get("asof") and v.get("asof") != p.get("date") else ""
         pe_txt = f"{pe} · {pct}%"
-        pe_note = f"2017 至今分位 · 单笔仓位 ×{coef}{pe_asof}"
+        pe_note = f"2017 至今分位 · 仅描述（仓位看环境层 ERP）{pe_asof}"
     else:
         pe_txt, pe_note = "—", "估值取数失败"
     amt_note = ""
@@ -857,8 +896,12 @@ def etf_share_block(payload):
     sector, ms = total(ETF_SECTOR)
     print(f"[info] ETF 份额匹配 {len(sh)} 只 · 宽基 {broad:.0f} 亿份 · 行业 {sector:.0f} 亿份")
     d = payload["date"]
-    if not hist or hist[-1]["d"] != d:
-        hist.append({"d": d, "b": round(broad, 1), "s": round(sector, 1)})
+    row = {"d": d, "b": round(broad, 1), "s": round(sector, 1)}
+    # 2026-12-16：同一天重跑覆盖当天行，避免 11:59 盘中值留在 etf.hist。
+    if hist and hist[-1]["d"] == d:
+        hist[-1] = row
+    else:
+        hist.append(row)
     hist = hist[-60:]
 
     def chg(key, n):
@@ -893,14 +936,14 @@ def fund_strip(p):
     else:
         tag, tcls = "一票未定", "dim"
 
-    v_sub = "20 日均额分位" + (f" · 量比 {ratio:.2f}" if ratio is not None else "")
+    v_sub = "沪深300 20日均额分位" + (f" · 量比 {ratio:.2f}" if ratio is not None else "")
     f_sub = "东财口径主力净流入" if flow is not None else "主力取数失败（缺一票）"
     ann, pctl, win = ifr.get("ann"), ifr.get("pct"), bb.get("window")
     if ann is None:
         d_val, d_sub = "—", "基差未取到"
     else:
         d_val = f"{ann:+.1f}%"
-        d_sub = (f"IF 年化 · {win or 250} 日分位 {pctl}%（只报状态）"
+        d_sub = (f"IF 年化 · {win or 250} 日年化分位 {pctl}%（只报状态）"
                  if pctl is not None else f"IF 年化 · {win or 250} 日窗口")
     return f"""<div class="fund">
 <div class="fund-h"><b>资金三态</b><span class="badge {tcls}">{tag}</span>
@@ -915,16 +958,16 @@ def fund_strip(p):
 def breadth_flag(p):
     """宽度证伪：指数和「多数票」往两个方向走时才提示，单日噪声大，只作提示不作信号。"""
     d = p.get("daily") or {}
-    ur = d.get("up_ratio")
+    ur = d.get("breadth")          # 含平盘，和波动层/每日体检同一个“在涨%”
     m20 = (d.get("ma20") or {}).get("pct")
     px, ma = p.get("px"), p.get("ma20")
     if px is None or ma is None or ur is None:
         return ""
     if px > ma and (ur < 40 or (m20 is not None and m20 < 40)):
         w = f"、均线宽度 {m20:.0f}%" if m20 is not None else ""
-        return f'<span class="badge warn" title="单日噪声大，只作提示">假涨：涨家 {ur:.0f}%{w}</span>'
+        return f'<span class="badge warn" title="单日噪声大，只作提示">假涨：广度 {ur:.0f}%{w}</span>'
     if px <= ma and ur > 60:
-        return f'<span class="badge warn" title="单日噪声大，只作提示">跌不动：涨家 {ur:.0f}%</span>'
+        return f'<span class="badge warn" title="单日噪声大，只作提示">跌不动：广度 {ur:.0f}%</span>'
     return ""
 
 
@@ -1142,7 +1185,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 </div></details>
 {vchart}
 {basis_fold}
-<div class="foot">口径：量能分位=20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接；三层框架见上方明细（环境管仓位、结构管方向、波动管当天真假）。数据源：中证指数官网、新浪期货、东方财富、中国货币网（FDR007/同业存单）、中金所（股指期权）、腾讯（恒指）。{p['src_note']}</div>
+<div class="foot">口径：量能分位=**沪深300** 20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接，分位为年化基差分位；三层框架见上方明细（环境管仓位、结构管方向、波动管当天真假）。数据源：中证指数官网、新浪期货、东方财富、中国货币网（FDR007/同业存单）、中金所（股指期权）、腾讯（恒指）。{p['src_note']}</div>
 </div></body></html>"""
 
 
