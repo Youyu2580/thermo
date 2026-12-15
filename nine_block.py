@@ -252,6 +252,8 @@ def build(payload):
 
     basis_rows = {r.get("prod"): r for r in ((payload.get("basis") or {}).get("rows") or [])}
     ifr = basis_rows.get("IF") or {}
+    basis_asof = (payload.get("basis") or {}).get("asof")
+    val_asof = val.get("asof")
 
     hs = idx.get("hs300")
     div = idx.get("div") or {}
@@ -321,7 +323,8 @@ def build(payload):
     if y10:
         parts.append(f"10Y 国债 {y10:.2f}%（5 日 {bp:+.0f}bp）" if bp is not None else f"10Y 国债 {y10:.2f}%")
     if ifr.get("rate") is not None:
-        parts.append(f"IF 基差 {ifr['rate']:+.2f}%（年化分位 {ifr.get('pct', '—')}%）")
+        parts.append(f"IF 基差 {ifr['rate']:+.2f}%（年化分位 {ifr.get('pct', '—')}%"
+                     + (f"，{basis_asof}" if basis_asof else "") + "）")
     facts = "；".join(parts) if parts else "成交额 / 利率 / 基差均未取到"
     if flow is not None and flow < 0 and vol_ratio is not None and vol_ratio < 1:
         act, note = "防御/控仓", "缩量 + 主力净流出，先控仓等放量"
@@ -400,7 +403,8 @@ def build(payload):
     facts = (f"红利−科创50 的 20 日价差 {spread:+.2f}pct"
              + (f"（5 日前 {spread5:+.2f}，{trend}）" if spread5 is not None else "")
              + f"；中证1000−上证50 20 日 {small_big:+.2f}pct；全指 PE {pe if pe else '—'}"
-             + (f"（{pe_pct}% 分位）" if pe_pct is not None else ""))
+             + (f"（{pe_pct}% 分位"
+                + (f"，{val_asof}" if val_asof else "") + "）" if pe_pct is not None else ""))
     if spread > 0:
         act, note = "持有价值", f"价值占优，价差在{trend or '维持'}"
     else:
