@@ -10,6 +10,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 TZ = timezone(timedelta(hours=8))
 
@@ -327,7 +328,7 @@ def build(md=None):
                             s[0] += 1
                         break
         n = up + dn
-        d["n"] = n
+        d["n"] = n          # 先给涨跌家数；后面算完平盘会改成“全部交易家数”
         d["up"] = up
         d["dn"] = dn
         d["up_ratio"] = round(up / n * 100, 1) if n else None
@@ -353,9 +354,20 @@ def build(md=None):
                 lim = 30.0
             elif code.startswith(("300", "301", "688", "689")):
                 lim = 20.0
-            if pct >= lim - 0.15:
+            # 2026-12-16：按昨收算精确涨停价再比收盘价。旧版用 changepercent
+            # 的 ±(lim-0.15) 阈值：低价股 1.24→1.12 是跌停但只有 -9.68%，会漏；
+            # 11.223 涨停/跌停价四舍五入到 11.22，收 11.23 只差一档也会被误算。
+            prev = _num(r.get("settlement"))
+            close = _num(r.get("trade"))
+            if not prev or prev <= 0 or not close:
+                continue
+            up_px = float((Decimal(str(prev)) * (Decimal("1") + Decimal(str(lim)) / Decimal("100")))
+                          .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            dn_px = float((Decimal(str(prev)) * (Decimal("1") - Decimal(str(lim)) / Decimal("100")))
+                          .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            if close >= up_px - 0.001:
                 lu += 1
-            elif pct <= -(lim - 0.15):
+            elif close <= dn_px + 0.001:
                 ld += 1
         d["lu"], d["ld"] = lu, ld
         amts.sort(reverse=True)
@@ -382,6 +394,8 @@ def build(md=None):
         # 广度按口播原口径：上涨家数 / 全部交易家数（平盘算在分母里，停牌剔除）
         d["flat"] = fl
         tot = up + dn + fl
+        d["n"] = tot          # 全市场只数（涨+跌+平）；旧版只写涨+跌，页面少算 171 只平盘
+        d["up_dn"] = n
         if tot:
             d["breadth"] = round(up / tot * 100, 2)
         if a_up > 0 and a_dn > 0:
@@ -412,13 +426,34 @@ def build(md=None):
         try:
             vh = [h for h in (_prev_json().get("daily") or {}).get("vh") or []
                   if isinstance(h, dict) and h.get("d")]
-            if not vh or vh[-1].get("d") != d.get("date"):
-                vh.append({"d": d.get("date"), "b": d.get("breadth"),
-                           "au": d.get("amt_up_ratio"), "sp": d.get("spread"),
-                           "t": d.get("trin"), "zt": lu, "dt": ld})
+            row = {"d": d.get("date"), "b": d.get("breadth"),
+                   "au": d.get("amt_up_ratio"), "sp": d.get("spread"),
+                   "t": d.get("trin"), "zt": lu, "dt": ld}
+            # 2026-12-16：同一天重跑要覆盖当天行，不能只 append 第一批（11:59 盘中值）。
+            if vh and vh[-1].get("d") == d.get("date"):
+                vh[-1] = row
+            else:
+                vh.append(row)
             d["vh"] = vh[-500:]
         except Exception as e:  # noqa
             d["err_vh"] = f"{type(e).__name__}"
+        # 全市场成交额历史（用于九派 C 的日环比；同一天重跑也能拿前一天）
+        try:
+            prev_d = _prev_json().get("daily") or {}
+            ah = [h for h in prev_d.get("amt_hist") or []
+                  if isinstance(h, dict) and h.get("d") and h.get("amt")]
+            if (prev_d.get("date") and prev_d.get("amt")
+                    and prev_d.get("date") < d.get("date")
+                    and not any(h["d"] == prev_d["date"] for h in ah)):
+                ah.append({"d": prev_d["date"], "amt": prev_d["amt"]})
+            if d.get("amt") and d.get("date"):
+                if ah and ah[-1]["d"] == d["date"]:
+                    ah[-1] = {"d": d["date"], "amt": d["amt"]}
+                else:
+                    ah.append({"d": d["date"], "amt": d["amt"]})
+            d["amt_hist"] = sorted(ah, key=lambda h: h["d"])[-60:]
+        except Exception as e:  # noqa
+            d["err_amt_hist"] = f"{type(e).__name__}"
         d["tiers"] = [{"name": nm, "n": tstat[nm][1], "up_ratio": round(tstat[nm][0] / tstat[nm][1] * 100, 1)}
                       for nm, _, _ in tiers if tstat[nm][1] > 0]
         d["med"] = round(sorted([_num(r.get("changepercent")) for r in rows
@@ -498,8 +533,8 @@ def html(d):
 
     rows = [
         _row("今天多少人赚钱",
-             f'{d["up"]} 涨 / {d["dn"]} 跌 · <b class="{wc}">{ur:.0f}% 在涨</b>',
-             f'中位涨跌 {d.get("med", 0):+.1f}%',
+             f'{d["up"]} 涨 / {d["dn"]} 跌 / {d.get("flat", 0)} 平 · <b class="{wc}">{ur:.0f}% 在涨</b>',
+             f'中位涨跌 {d.get("med", 0):+.1f}% · 广度=上涨/全部交易家数（含平盘）',
              ""),
     ]
     if m20 is not None:
@@ -532,13 +567,14 @@ def html(d):
     dt = d.get("date") or (d.get("curve") or {}).get("date") or ""
     cd = (d.get("curve") or {}).get("date") or ""
     curve_note = f" · 国债曲线截至 {cd}" if cd and dt and cd != dt else ""
+    stale_note = " · 沿用上次" if d.get("stale") else ""
     return (
         '<h2>每日体检 · 白话版（收盘后 3 分钟）</h2>'
         '<div class="chk">'
         f'<div class="chk-top"><span class="badge {wc}">{wx}</span>'
         f'<span class="chk-act">今天：{act}</span></div>'
         + "".join(rows) +
-        f'<div class="chk-foot">数据截至 {dt} 收盘{curve_note} · 全市场 {d.get("n")} 只（含北交所）· '
+        f'<div class="chk-foot">数据截至 {dt} 收盘{curve_note}{stale_note} · 全市场 {d.get("n")} 只（含北交所）· '
         f'生成 {d.get("ts")} · 只描述今天发生了什么，不预测涨跌；动作只有「减 / 不动」，没有「买」。'
         '</div></div>'
     )
