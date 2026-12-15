@@ -138,8 +138,10 @@ def fetch_treasury():
     return out
 
 
-def build_env(daily):
+def build_env(payload):
     env = {"ok": False, "items": []}
+    daily = payload.get("daily") or {}
+    val = payload.get("val") or {}
     curves = daily.get("curve") or {}
     y10 = _f(curves.get("y10"))
     y10_src = "中债曲线(国债)"
@@ -148,7 +150,14 @@ def build_env(daily):
         trs = fetch_treasury()
     except Exception as e:  # noqa
         env["err_treasury"] = type(e).__name__
-    us10 = trs[0]["us10y"] if trs else None
+    # 2026-12-16：不能只取 trs[0]。12-15 那行只有中国 10Y，美国 10Y 在 12-14；
+    # 旧逻辑把 us10 取成 None，整条中美利差都显示“—”。
+    us_row = next((r for r in trs if r.get("us10y") is not None
+                   and r.get("cn10y") is not None), None)
+    if us_row is None:
+        us_row = next((r for r in trs if r.get("us10y") is not None), None)
+    us10 = us_row["us10y"] if us_row else None
+    us_cn10 = us_row.get("cn10y") if us_row else None
     if y10 is None and trs and trs[0].get("cn10y"):
         y10 = trs[0]["cn10y"]
         y10_src = "东财中美国债表"
@@ -171,12 +180,17 @@ def build_env(daily):
         env["err_ncd"] = type(e).__name__
 
     pol = policy_rate(str(daily.get("date") or date.today().isoformat()))
-    spread_bp = round((y10 - us10) * 100, 1) if (y10 is not None and us10 is not None) else None
+    # 中美利差用同一天的 cn/us（取最近一条两者都有的），不能拿今天的中国 10Y 减昨天的美国 10Y。
+    spread_bp = (round((us_cn10 - us10) * 100, 1)
+                 if (us_cn10 is not None and us10 is not None) else None)
     dr_spread = round((dr20 - pol) * 100, 1) if dr20 is not None else None
 
     pe_w = _f(daily.get("pe_w"))
     pe_med = _f(daily.get("pe_med"))
-    erp_w = round(100.0 / pe_w - y10, 2) if (pe_w and y10) else None
+    # 2026-12-16：仓位闸门的 PE 用中证全指 000985 官方 PE，与 2019-2026 回测一致；
+    # 旧版用新浪全 A 加权 PE（16.93），和回测的 000985（16.31）不是同一条序列。
+    pe_gate = _f(val.get("pe")) or pe_w
+    erp_w = round(100.0 / pe_gate - y10, 2) if (pe_gate and y10) else None
     erp_m = round(100.0 / pe_med - y10, 2) if (pe_med and y10) else None
 
     # ===== 2026-12-12 回测结论（2019-01~2026-11，1907 个交易日，中证全指 000985）=====
@@ -194,7 +208,8 @@ def build_env(daily):
         state, cap, basis_note = "数据不足", None, "ERP 取不到"
     elif erp_w >= ERP_CHEAP:
         state, cap = "极端便宜", 80
-        basis_note = f"ERP {erp_w:.2f}pp ≥ p90 {ERP_CHEAP}（20日均值 +2.07%/胜率 60%）"
+        basis_note = (f"ERP {erp_w:.2f}pp ≥ p90 {ERP_CHEAP}"
+                      "（回测同档 n=189，20日均值 +3.30%/胜率 60.8%）")
     elif erp_w <= ERP_RICH:
         state, cap = "极端贵", 30
         basis_note = f"ERP {erp_w:.2f}pp ≤ p25 {ERP_RICH}"
@@ -205,10 +220,12 @@ def build_env(daily):
     env.update({
         "ok": bool(y10 is not None or dr20 is not None),
         "asof": daily.get("date"),
-        "y10": y10, "y10_src": y10_src, "us10y": us10, "spread_bp": spread_bp,
+        "y10": y10, "y10_src": y10_src, "us10y": us10,
+        "us10_d": us_row.get("d") if us_row else None,
+        "us_cn10y": us_cn10, "spread_bp": spread_bp,
         "fdr007": fdr007, "fr007": fr007, "dr20": dr20, "policy": pol, "dr_spread": dr_spread,
         "ncd1y": ncd.get("y1"), "ncd_d": ncd.get("d"),
-        "pe_w": pe_w, "pe_med": pe_med, "erp_w": erp_w, "erp_m": erp_m,
+        "pe_w": pe_w, "pe_med": pe_med, "pe_gate": pe_gate, "erp_w": erp_w, "erp_m": erp_m,
         "state": state, "cap": cap, "basis_note": basis_note,
         "erp_cheap": ERP_CHEAP, "erp_rich": ERP_RICH,
         "n_frr": len(frr),
@@ -259,9 +276,13 @@ def build_struct(payload):
     # 中位 PE 历史分位：每天存一行，云端自然攒（不外部回补，和时间/资金温度计的做法一致）
     hist = [h for h in ((_prev().get("layer") or {}).get("struct") or {}).get("hist") or []
             if isinstance(h, dict) and h.get("d") and _f(h.get("m"))]
-    d0 = payload.get("date")
-    if pm and d0 and (not hist or hist[-1].get("d") != d0):
-        hist.append({"d": d0, "m": pm})
+    d0 = daily.get("date") or payload.get("date")
+    if pm and d0:
+        # 2026-12-16：同一天重跑覆盖当天行（11:59 盘中值不能留在归档里）
+        if hist and hist[-1].get("d") == d0:
+            hist[-1] = {"d": d0, "m": pm}
+        else:
+            hist.append({"d": d0, "m": pm})
     hist = [{"d": h["d"], "m": _f(h["m"])} for h in hist][-400:]
     st["hist"] = hist
     pct = None
@@ -277,6 +298,7 @@ def build_struct(payload):
     except Exception as e:  # noqa
         st["err_gdp"] = type(e).__name__
     st["gdp_yi"] = gdp.get("gdp_yi")
+    st["gdp_d"] = gdp.get("d")
     mc = _f(daily.get("mktcap_yi"))
     st["mktcap_yi"] = mc
     st["buffett"] = round(mc / gdp["gdp_yi"] * 100, 1) if (mc and gdp.get("gdp_yi")) else None
@@ -312,8 +334,8 @@ def build_struct(payload):
     st["pe_pct_use"], st["pe_pct_tag"] = pct_use, pct_tag
     if pm and pct_use is not None:
         s = "偏弱" if pct_use >= 70 else ("偏强" if pct_use <= 30 else "中性")
-        dims.append({"k": "估值（" + pct_tag + "）", "v": f"{pm:.1f} 倍", "s": s,
-                     "n": f"{pct_n} 分位 {pct_use:.0f}%；加权 PE {st['pe_w']}，中位 {pm}"})
+        dims.append({"k": "估值（中位 PE）", "v": f"{pm:.1f} 倍", "s": s,
+                     "n": f"{pct_n} 分位 {pct_use:.0f}%（{pct_tag}）；加权 PE {st['pe_w']}，中位 {pm}"})
     elif pm:
         dims.append({"k": "估值（全A中位PE）", "v": f"{pm:.1f} 倍", "s": "中性",
                      "counted": False, "n": f"分位待积累（{len(hist)}/60 日）· 不计数"})
@@ -434,29 +456,42 @@ def fetch_pcr(dstr):
 
 def build_vol(payload):
     daily = payload.get("daily") or {}
-    vol = {"ok": False, "asof": payload.get("date")}
+    vol = {"ok": False, "asof": daily.get("date") or payload.get("date")}
     vol["breadth"] = _f(daily.get("breadth")) if daily.get("breadth") is not None else _f(daily.get("up_ratio"))
-    vol["up"], vol["dn"] = daily.get("up"), daily.get("dn")
+    vol["up"], vol["dn"], vol["flat"] = daily.get("up"), daily.get("dn"), daily.get("flat")
     vol["amt_up_ratio"] = _f(daily.get("amt_up_ratio"))
     vol["spread"] = _f(daily.get("spread"))
     vol["trin"] = _f(daily.get("trin"))
     vol["amt"] = _f(daily.get("amt"))
     vol["amt_ratio"] = _f((payload.get("today") or {}).get("amt_ratio"))
+    pools = {}
     try:
-        vol.update(fetch_pools(payload.get("date")))
+        pools = fetch_pools(payload.get("date")) or {}
+        vol["max_lb"] = pools.get("max_lb")
+        vol["pool_zt"] = pools.get("zt")
+        vol["pool_dt"] = pools.get("dt")
     except Exception as e:  # noqa
         vol["err_pool"] = type(e).__name__
+    # 2026-12-16：涨跌停家数与九派 F / 每日体检统一用 daily_block 的精确涨停价口径；
+    # 东财池只保留 max_lb（连板高度），避免同一页出现 41 和 40 两个涨停数。
+    vol["zt"] = daily.get("lu") if daily.get("lu") is not None else pools.get("zt")
+    vol["dt"] = daily.get("ld") if daily.get("ld") is not None else pools.get("dt")
     try:
         vol["pcr"] = fetch_pcr(payload.get("date"))
     except Exception as e:  # noqa
         vol["err_pcr"] = type(e).__name__
 
+    chg = _f((payload.get("today") or {}).get("chg"))
+    vol["chg"] = chg
     sp, br = vol["spread"], vol["breadth"]
     if sp is not None and br is not None:
         if sp <= -8 and br >= 50:
             state, note = "小票普涨·钱在流出", "涨的家数过半，但涨侧只占了小成交额：涨的是小票，大票在跌"
         elif sp >= 8 and br <= 40:
-            state, note = "权重撑指数·多数在跌", "指数被少数权重撑住，多数股票在跌（假红）"
+            if chg is not None and chg > 0:
+                state, note = "权重撑指数·多数在跌", "指数被少数权重撑住，多数股票在跌（假红）"
+            else:
+                state, note = "权重抗跌·多数在跌", "指数也在跌，权重相对强、多数股票更弱"
         elif abs(sp) <= 8:
             state, note = "两侧均衡", "涨跌两侧家数与成交额大致匹配，没有明显偏向"
         else:
@@ -471,7 +506,7 @@ def build_vol(payload):
 def build(payload):
     layer = {"ts": datetime.now(TZ).strftime("%Y-%m-%d %H:%M")}
     try:
-        layer["env"] = build_env(payload.get("daily") or {})
+        layer["env"] = build_env(payload)
     except Exception as e:  # noqa
         layer["env"] = {"ok": False, "err": f"{type(e).__name__}: {e}"[:200]}
     try:
@@ -488,14 +523,18 @@ def build(payload):
         h = [x for x in (_prev().get("layer") or {}).get("hist") or []
              if isinstance(x, dict) and x.get("d")]
         d0 = payload.get("date")
-        if d0 and (not h or h[-1].get("d") != d0):
+        if d0:
             en = layer.get("env") or {}
             st = layer.get("struct") or {}
             vo = layer.get("vol") or {}
-            h.append({"d": d0, "px": _f(payload.get("px")), "pe300": st.get("pe300"),
-                      "e": en.get("state"), "cap": en.get("cap"), "erp": en.get("erp_w"),
-                      "s": st.get("verdict"), "cov": st.get("cover"), "ag": st.get("agree"),
-                      "v": vo.get("state"), "b": vo.get("breadth"), "sp": vo.get("spread")})
+            row = {"d": d0, "px": _f(payload.get("px")), "pe300": st.get("pe300"),
+                   "e": en.get("state"), "cap": en.get("cap"), "erp": en.get("erp_w"),
+                   "s": st.get("verdict"), "cov": st.get("cover"), "ag": st.get("agree"),
+                   "v": vo.get("state"), "b": vo.get("breadth"), "sp": vo.get("spread")}
+            if h and h[-1].get("d") == d0:
+                h[-1] = row
+            else:
+                h.append(row)
         layer["hist"] = h[-400:]
     except Exception as e:  # noqa
         layer["hist_err"] = f"{type(e).__name__}"
@@ -556,10 +595,11 @@ def html(layer, p=None):
     env_rows = [
         ("10Y 国债", _num(env.get("y10"), "%.4f%%"), env.get("y10_src") or "",
          "方向看 20 日均线，不看单日"),
-        ("美国 10Y", _num(env.get("us10y"), "%.2f%%"), "东财中美国债",
+        ("美国 10Y", _num(env.get("us10y"), "%.2f%%"),
+         "东财中美国债" + (f"（{env.get('us10_d')}）" if env.get("us10_d") else ""),
          "只作利差输入"),
-        ("中美 10Y 利差", _num(env.get("spread_bp"), "%+.1fbp"), "中国−美国",
-         "只作描述：2026-12-11 为 −336bp，回测未见方向性"),
+        ("中美 10Y 利差", _num(env.get("spread_bp"), "%+.1fbp"), "中国−美国（同一交易日）",
+         "只作描述：取最近一条中美都有的同日数据，回测未见方向性"),
         ("DR007（FDR007 定盘）", _num(env.get("fdr007"), "%.4f%%"), "中国货币网",
          "存款类机构 7 天回购定盘，等价 DR007 定盘版"),
         ("DR007 20 日均", _num(env.get("dr20"), "%.4f%%"), "自算",
@@ -569,9 +609,10 @@ def html(layer, p=None):
         ("DR007 − 政策利率", _num(env.get("dr_spread"), "%+.1fbp"), "自算",
          "只作描述：历史中位 +18bp、75% 日子在 +5bp 上，固定 ±5bp 不可用"),
         ("同业存单 1Y", _num(env.get("ncd1y"), "%.4f%%"), "中国货币网", "银行负债成本"),
-        ("股债性价比 ERP（加权口径）", _num(env.get("erp_w"), "%+.2fpp"),
-         f"1/PE {env.get('pe_w')} − 10Y", "极端便宜 ≥p90 4.66pp / 极端贵 ≤p25 3.05pp（2019-2026 回测标定）"),
-        ("股债性价比 ERP（中位口径）", _num(env.get("erp_m"), "%+.2fpp"),
+        ("股债性价比 ERP（中证全指 PE）", _num(env.get("erp_w"), "%+.2fpp"),
+         f"1/PE {env.get('pe_gate') or env.get('pe_w')} − 10Y",
+         "极端便宜 ≥p90 4.66pp / 极端贵 ≤p25 3.05pp（2019-2026 回测标定，回测即用 000985 官方 PE）"),
+        ("股债性价比 ERP（全A中位 PE）", _num(env.get("erp_m"), "%+.2fpp"),
          f"1/PE {env.get('pe_med')} − 10Y", "两个口径会打架，差 >2pp 说明盈利集中在大票"),
     ]
     env_html = "".join(
@@ -586,6 +627,7 @@ def html(layer, p=None):
         f'{x["s"]}{"" if x.get("counted", True) else "（不计数）"}</td>'
         f'<td class="dim">{x.get("n","")}</td></tr>'
         for x in st.get("dims") or [])
+    etf_cur = (p or {}).get("etf") or {}
     st_extra = [
         ("全A 中位 PE", _num(st.get("pe_med"), "%.2f"), "普通股票贵不贵"),
         ("全A 加权 PE", _num(st.get("pe_w"), "%.2f"), "大票压着，会被粉饰"),
@@ -593,10 +635,12 @@ def html(layer, p=None):
         ("中位 PE 分位", (_num(st.get("pe_pct"), "%.0f%%") if st.get("pe_pct") is not None
                         else f"待积累 {st.get('hist_n') or 0}/60 日"),
          "自建序列，60 日后切换为估值维度的主判据"),
-        ("被动资金（宽基ETF份额）", ("取数失败" if st.get("etf_b20") is None else f"{st.get('etf_b20'):+.1f}% / 20日"),
-         "新浪 ETF 全表（份额=总市值÷价格）；缺码或失败时这一维不计入"),
+        ("被动资金（宽基ETF份额）",
+         (f"{st.get('etf_b20'):+.1f}% / 20日" if st.get("etf_b20") is not None
+          else (f"待积累 {etf_cur.get('n')}/20 日（不计入）" if etf_cur.get("n") else "取数失败")),
+         "新浪 ETF 全表（份额=总市值÷价格）；攒够 20 日才计入，缺码或失败时这一维不计入"),
         ("总市值/GDP", _num(st.get("buffett"), "%.1f%%"),
-         f"市值 {st.get('mktcap_yi')} 亿 / GDP {st.get('gdp_yi')} 亿"),
+         f"市值 {st.get('mktcap_yi')} 亿 / GDP {st.get('gdp_yi')} 亿（{st.get('gdp_d') or '年度值'}）"),
     ]
     st_html = "".join(
         f'<tr><td>{a}</td><td>{b}</td><td class="dim">{c}</td></tr>' for a, b, c in st_extra)
@@ -607,13 +651,15 @@ def html(layer, p=None):
     pcr_txt = "、".join(f"{p} {v['vol']}" for p, v in pcr_by.items() if v.get("vol") is not None)
     vol_rows = [
         ("广度（上涨家数占比）", _num(vol.get("breadth"), "%.2f%%"),
-         f'涨 {vol.get("up")} / 跌 {vol.get("dn")}', "&gt;80% 普涨 / &lt;20% 普跌"),
+         f'涨 {vol.get("up")} / 跌 {vol.get("dn")} / 平 {vol.get("flat", 0)}',
+         "&gt;80% 普涨 / &lt;20% 普跌；含平盘"),
         ("涨侧成交额占比", _num(vol.get("amt_up_ratio"), "%.2f%%"), "", "不看权重，只看钱"),
         ("额价差", _num(vol.get("spread"), "%+.2fpp"), "涨额占比−广度", "正=钱偏涨侧，负=钱偏跌侧"),
         ("阿姆士 TRIN", _num(vol.get("trin"), "%.3f"), "家数比÷金额比", "=1 正常，离 1 越远越极端"),
         ("成交额", _num(vol.get("amt"), "%.0f 亿"), "全市场", "跨年不可直接比"),
-        ("量比", _num(vol.get("amt_ratio"), "%.2f"), "÷20日均额", "放量不含方向"),
-        ("涨停 / 跌停", f'{vol.get("zt", "—")} / {vol.get("dt", "—")}', "东财涨停池", "剔除 ST"),
+        ("量比", _num(vol.get("amt_ratio"), "%.2f"), "沪深300 ÷20日均额", "放量不含方向"),
+        ("涨停 / 跌停", f'{vol.get("zt", "—")} / {vol.get("dt", "—")}',
+         "按收盘涨停价（连板来自东财池）", "剔除 ST"),
         ("最高连板", _num(vol.get("max_lb"), "%d 板"), "", "赚钱效应的高度"),
         ("股指期权 PCR（量）", _num(pcr.get("pcr_vol"), "%.3f"), pcr_txt or "中金所",
          "认沽/认购；IO 大盘、MO 小盘分开看；ETF 期权 300/500 未打通"),
@@ -626,7 +672,9 @@ def html(layer, p=None):
     head = (
         f'<h2>三层速览 · 环境 → 结构 → 波动'
         f'<span class="dim" style="font-weight:400">　环境管仓位、结构管方向、波动管当天真假；'
-        f'只有环境给上限，不给买卖点</span></h2>'
+        f'只有环境给上限，不给买卖点</span>'
+        + ('<span class="dim">（沿用上次）</span>' if layer.get("stale") else '')
+        + '</h2>'
         f'<div class="grid">{"".join(cards)}</div>'
     )
     detail = (
