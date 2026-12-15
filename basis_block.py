@@ -183,23 +183,30 @@ def build():
             if not s:
                 continue
             oi, c, sym = best[d]
-            series.append((d, sym, c, s, (c - s) / s * 100.0))
+            rate = (c - s) / s * 100.0
+            yy, mm = 2000 + int(sym[-4:-2]), int(sym[-2:])
+            days = max((_third_friday(yy, mm) - date.fromisoformat(d)).days, 1)
+            series.append((d, sym, c, s, rate, rate * 365.0 / days))
         if not series:
             continue
-        d, sym, c, s, rate = series[-1]
+        d, sym, c, s, rate, ann = series[-1]
         asof = max(asof, d)
-        yy, mm = 2000 + int(sym[-4:-2]), int(sym[-2:])
-        days = max((_third_friday(yy, mm) - date.fromisoformat(d)).days, 1)
-        hist = [x[4] for x in series[-WINDOW:]]
-        # 分位至少要有 60 个样本才可信；只拿到一根快照就别硬算成 100%
-        pct = _pct(hist, rate) if len(hist) >= 60 else None
+        days = max((_third_friday(2000 + int(sym[-4:-2]), int(sym[-2:]))
+                    - date.fromisoformat(d)).days, 1)
+        raw = [x[4] for x in series[-WINDOW:]]
+        hist = [x[5] for x in series[-WINDOW:]]
+        # 2026-12-16：分位改为按「年化基差」算。原始基差率在换月（如 12-14
+        # 主力切到 2703）时因剩余期限不同会跳变，250 日原始分位会从 37% 变成 4%。
+        # 原始分位保留在 pct_raw 里只作排查，不再用于页面“拥挤度”判断。
+        pct = _pct(hist, ann) if len(hist) >= 60 else None
+        pct_raw = _pct(raw, rate) if len(raw) >= 60 else None
         if pct is None:
             partial = True
         rows.append({
             "prod": prod, "label": label, "contract": sym,
             "fut": round(c, 2), "spot": round(s, 2), "rate": round(rate, 3),
-            "ann": round(rate * 365.0 / days, 2), "days": days,
-            "pct": pct, "n": len(hist),
+            "ann": round(ann, 2), "days": days,
+            "pct": pct, "pct_raw": pct_raw, "n": len(hist),
         })
     if not rows:
         raise RuntimeError("期货基差取数失败（%s）" % ("; ".join(sorted(_ERRS)[:6]) or "新浪接口无返回"))
@@ -217,10 +224,10 @@ def html(b):
         cards += (
             '<div class="card"><div class="k">%s %s</div>'
             '<div class="v" style="font-size:20px">%+.2f%%'
-            '<small>基差率 · %s 日分位 %s · 年化 %+.1f%%</small></div></div>'
+            '<small>基差率 · %s 日年化分位 %s · 年化 %+.1f%%</small></div></div>'
             % (r["prod"], r["label"], r["rate"], r["n"], pct, r["ann"])
         )
-    brief = " · ".join("%s %+.2f%%（分位 %s）" % (
+    brief = " · ".join("%s %+.2f%%（年化分位 %s）" % (
         r["prod"], r["rate"], "—" if r["pct"] is None else "%d%%" % r["pct"]) for r in b["rows"])
     return f"""<h2>对冲成本 · 期指基差（{b['asof']} 收盘 · 主力合约）</h2>
 <div class="card" style="padding:12px 16px;margin-bottom:12px">
@@ -228,5 +235,5 @@ def html(b):
 <div class="sub" style="margin-top:6px">负=贴水（期货比现货便宜）。贴水越深＝对冲盘越拥挤、悲观越贵，这是「拥挤度坐标」，不是方向信号：2019–2021 IC 长期深贴水，中证500 照样涨。</div>
 </div>
 <div class="grid">{cards}</div>
-<div class="sub">口径：主力合约按每日持仓量最大者拼接（不是连续合约），基差率=（期货收盘−现货）/现货；年化按距交割自然日折算；分位取近 {b['window']} 个交易日。5–8 月分红季贴水含分红因素，读数天然偏低，别当情绪。数据源：新浪期货 + {b.get('src') or '东财'}指数{'；现货历史不足，分位未算' if b.get('partial') else ''}。</div>
+<div class="sub">口径：主力合约按每日持仓量最大者拼接（不是连续合约），基差率=（期货收盘−现货）/现货；年化按距交割自然日折算；分位按**年化基差**取近 {b['window']} 个交易日（原始基差率分位在换月时会跳变，只保留在数据里作排查，不用于判断）。5–8 月分红季贴水含分红因素，读数天然偏低，别当情绪。数据源：新浪期货 + {b.get('src') or '东财'}指数{'；现货历史不足，分位未算' if b.get('partial') else ''}。</div>
 """
