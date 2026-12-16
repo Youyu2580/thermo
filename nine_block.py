@@ -344,12 +344,12 @@ def build(payload):
         rng_pos = (sz["c"] - sz["l"]) / rng * 100
         facts = (f"上证 {sz['c']:.2f}（{_p(sz['chg'])}），日内高 {sz['h']:.2f} / "
                  f"低 {sz['l']:.2f}，收盘落在日内 {rng_pos:.0f}% 位置；"
-                 f"距 20 日线 {_p(sz.get('above20'))}，沪深300 距 200 日线 {_p(above200)}")
+                 f"距 20 日线 {_p(sz.get('above20'))}，距 200 日线 {_p(above200)}")
     else:
         rng_pos = None
-        facts = f"上证行情未取到；沪深300 距 200 日线 {_p(above200)}"
+        facts = f"上证行情未取到；距 200 日线 {_p(above200)}"
     if above200 is not None and above200 < 0:
-        act, note = "防守", "指数在年线下方，反抽不追"
+        act, note = "防守", "指数在 200 日线下方，反抽不追"
     elif rng_pos is not None and rng_pos < 35 and sz.get("chg", 0) < 0:
         act, note = "等确认", "冲高回落收在日内低位，方向未明"
     elif (sz.get("above20") or -1) > 0:
@@ -480,10 +480,10 @@ def build(payload):
         macro_bits.append(f"10Y {y10:.2f}%")
     gates = {
         "market": (payload.get("regime") or "—")
-                  + ("（沪深300 在年线下方）" if payload.get("bear") else "（沪深300 在年线上方）"),
+                  + ("（上证 在250日线下方）" if payload.get("bear") else "（上证 在250日线上方）"),
         "macro": " · ".join(macro_bits) or "—",
-        "stop": ("年线下方：底仓≤3成，站回 20 日线补 1/3" if payload.get("bear")
-                 else "年线上方：按计划持有，单笔止损 −8%"),
+        "stop": ("250日线下方：总仓≤30%（每档10%），20日线、60日线各一档" if payload.get("bear")
+                 else "250日线上方：按计划持有，单笔止损 −8%"),
     }
     return {
         "date": d,
