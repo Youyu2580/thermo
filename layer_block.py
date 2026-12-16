@@ -522,12 +522,18 @@ def build(payload):
     try:
         h = [x for x in (_prev().get("layer") or {}).get("hist") or []
              if isinstance(x, dict) and x.get("d")]
+        # 历史 px 是沪深300，保留连续；2026-12-17 起主口径上证，另记 px_sh 与 bench。
+        for x in h:
+            if "bench" not in x:
+                x["bench"] = "sh000300"
         d0 = payload.get("date")
         if d0:
             en = layer.get("env") or {}
             st = layer.get("struct") or {}
             vo = layer.get("vol") or {}
-            row = {"d": d0, "px": _f(payload.get("px")), "pe300": st.get("pe300"),
+            row = {"d": d0, "px": _f(payload.get("hs300_px") or payload.get("px")),
+                   "px_sh": _f(payload.get("px")), "bench": "sh000001",
+                   "pe300": st.get("pe300"),
                    "e": en.get("state"), "cap": en.get("cap"), "erp": en.get("erp_w"),
                    "s": st.get("verdict"), "cov": st.get("cover"), "ag": st.get("agree"),
                    "v": vo.get("state"), "b": vo.get("breadth"), "sp": vo.get("spread")}
@@ -564,11 +570,13 @@ def html(layer, p=None):
     cards = []
     cap = env.get("cap")
     # 环境层只在 ERP 极端档给上限，其余不调整（回测见 build_env 注释）。
-    # 指数在年线下方时，任何上限再压到 3 成以下，否则首屏出现「防御档」与「上限 70%」打架。
+    # 指数在年线下方时，任何上限再压到 30% 以下，否则首屏出现「防御档」与「上限 70%」打架。
     if cap:
         cap_txt = f"上限 {cap}%"
         if bear:
             cap_txt += f" → 年线下方实际 ≤{min(cap, 30)}%"
+    elif bear:
+        cap_txt = "ERP 不调整；年线下方实际 ≤30%"
     else:
         cap_txt = "上限不调整（按档位）"
     cards.append(
@@ -672,7 +680,7 @@ def html(layer, p=None):
     head = (
         f'<h2>三层速览 · 环境 → 结构 → 波动'
         f'<span class="dim" style="font-weight:400">　环境管仓位、结构管方向、波动管当天真假；'
-        f'只有环境给上限，不给买卖点</span>'
+        f'环境层只给上限，不产生买卖信号</span>'
         + ('<span class="dim">（沿用上次）</span>' if layer.get("stale") else '')
         + '</h2>'
         f'<div class="grid">{"".join(cards)}</div>'
