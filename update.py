@@ -37,8 +37,9 @@ HDR = {
 }
 TZ = timezone(timedelta(hours=8))
 
-# 宽基 / 风格指数
+# 主基准（上证）+ 风格/全指
 IDX = {
+    "sh": ("000001", "上证"),
     "hs300": ("000300", "沪深300"),
     "div": ("000922", "中证红利"),
     "all": ("000985", "中证全指"),
@@ -50,7 +51,8 @@ SECTORS = [
     ("000928", "能源"), ("000930", "工业"), ("000934", "金融"),
     ("000922", "中证红利"), ("000300", "沪深300"),
 ]
-TENCENT = {"000300": "sh000300", "000922": "sh000922", "000985": "sh000985",
+TENCENT = {"000001": "sh000001", "000300": "sh000300", "000922": "sh000922",
+           "000985": "sh000985", "399006": "sz399006",
            "000688": "sh000688", "399967": "sz399967", "000935": "sh000935",
            "000932": "sh000932", "000928": "sh000928", "000930": "sh000930",
            "000934": "sh000934", "000933": "sh000933",
@@ -190,13 +192,13 @@ def after_close(mdate):
 def market_date():
     """最近一个已收盘交易日：取新浪快照的日期字段（盘中/盘后都指向最后一个成交日）。"""
     try:
-        s = sina_snaps(["sh000300"]).get("sh000300") or {}
+        s = sina_snaps(["sh000001"]).get("sh000001") or {}
         if s.get("date"):
             return s["date"]
     except Exception:
         pass
     try:
-        url = "https://qt.gtimg.cn/q=sh000300"
+        url = "https://qt.gtimg.cn/q=sh000001"
         req = urllib.request.Request(url, headers={"User-Agent": HDR["User-Agent"]})
         with urllib.request.urlopen(req, timeout=10) as r:
             f = r.read().decode("gbk", "replace").split('"')[1].split("~")
@@ -221,7 +223,8 @@ def fetch_index_perf(code, start="20170101"):
     return out
 
 
-EM_IDX = {"000300": "1.000300", "000922": "1.000922", "000985": "1.000985"}
+EM_IDX = {"000001": "1.000001", "399006": "0.399006",
+          "000300": "1.000300", "000922": "1.000922", "000985": "1.000985"}
 
 
 def _fetch_em(code, lmt):
@@ -338,14 +341,15 @@ def main():
         return
     for k, (code, name) in IDX.items():
         data[k] = fetch_kline(code, 520, want=mdate)
-    hs, dv, al = data["hs300"], data["div"], data["all"]
-    if not hs or not dv:
+    sh, hs, dv, al = data["sh"], data["hs300"], data["div"], data["all"]
+    if not sh or not hs or not dv:
         raise SystemExit("核心指数取数失败，稍后重试")
 
+    csh = [x["close"] for x in sh]
     c300 = [x["close"] for x in hs]
     cdiv = [x["close"] for x in dv]
-    last = c300[-1]
-    ma20, ma60, ma200, ma250 = ma(c300, 20), ma(c300, 60), ma(c300, 200), ma(c300, 250)
+    last = csh[-1]
+    ma20, ma60, ma200, ma250 = ma(csh, 20), ma(csh, 60), ma(csh, 200), ma(csh, 250)
 
     # 沪深300 与中证红利按「日期」对齐：任何一条落到 T-1 时，比值/涨幅都不会错位一天
     hs_by_d = {x["d"]: x["close"] for x in hs}
@@ -391,7 +395,7 @@ def main():
     # 当日快照：涨跌、量比、离均线位置
     today = {}
     try:
-        chg = (c300[-1] / c300[-2] - 1) * 100
+        chg = (csh[-1] / csh[-2] - 1) * 100
         base = sum(ams[-21:-1]) / 20 if len(ams) > 21 else (ams[-1] if ams else 0)
         amt_ratio = (ams[-1] / base) if (ams and base) else None
         div_chg = (dv_by_d[cd[-1]] / dv_by_d[cd[-2]] - 1) * 100 if len(cd) > 1 else 0.0
@@ -506,13 +510,47 @@ def main():
         except Exception as e:  # noqa
             print(f"[warn] {code} 估值失败: {e}")
 
+    # 四指数速览：主基准上证在前，沪深300最后对照
+    idx4 = []
+    for code, name, series in (("000001", "上证", sh),
+                               ("399006", "创业板", None),
+                               ("000688", "科创50", None),
+                               ("000300", "沪深300", hs)):
+        if series is None:
+            try:
+                series = fetch_kline(code, 520, want=mdate)
+            except Exception as e:  # noqa
+                print(f"[warn] {name} 取数失败: {e}")
+                continue
+        try:
+            closes = [x["close"] for x in series]
+            if len(closes) < 250 or closes[-2] <= 0:
+                continue
+            hi, lo = max(closes[-60:]), min(closes[-60:])
+            idx4.append({
+                "name": name, "code": code, "date": series[-1]["d"],
+                "close": round(closes[-1], 2),
+                "chg": round((closes[-1] / closes[-2] - 1) * 100, 2),
+                "ma20": round(ma(closes, 20), 2),
+                "ma60": round(ma(closes, 60), 2),
+                "ma250": round(ma(closes, 250), 2),
+                "above20": round((closes[-1] / ma(closes, 20) - 1) * 100, 2),
+                "above60": round((closes[-1] / ma(closes, 60) - 1) * 100, 2),
+                "above250": round((closes[-1] / ma(closes, 250) - 1) * 100, 2),
+                "pos": round((closes[-1] - lo) / (hi - lo) * 100) if hi > lo else None,
+            })
+        except Exception as e:  # noqa
+            print(f"[warn] {name} 四指数计算失败: {e}")
+
     used = sorted({v for v in SRC_LOG.values() if v and v != "失败"})
     payload = {
         "updated": datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
-        "date": hs[-1]["d"],
+        "date": sh[-1]["d"],
         "market_date": mdate,
         "amt_asof": amt_asof,
         "px": round(last, 2),
+        "hs300_px": round(hs[-1]["close"], 2),
+        "indices": idx4,
         "ma20": round(ma20, 2), "ma60": round(ma60, 2),
         "ma200": round(ma200, 2), "ma250": round(ma250, 2),
         "above200": round((last / ma200 - 1) * 100, 2),
@@ -1067,11 +1105,38 @@ def render(p):
             f'<td class="{"up" if s["r5"]>0 else "dn"}">{s["r5"]:+.2f}%</td>'
             f'<td class="dim">{s["pos"] if s["pos"] is not None else "-"}%</td></tr>'
         )
-    bear_box = (
-        '<div class="alert">大盘在年线（250 日）下方。按空仓纪律：底仓降到 3 成以下，'
-        '不接「低位共振」信号；站回 20 日线先补 1/3，站回 60 日线再补 1/3。</div>'
-        if p["bear"] else ""
-    )
+    idx_html = ""
+    for x in p.get("indices") or []:
+        def _cls(v):
+            return "up" if v > 0 else ("dn" if v < 0 else "dim")
+        idx_html += (
+            f'<tr><td>{x["name"]}</td>'
+            f'<td>{x["close"]:.2f}</td>'
+            f'<td class="{_cls(x["chg"])}">{x["chg"]:+.2f}%</td>'
+            f'<td>{x["ma20"]:.2f} <span class="{_cls(x["above20"])}">{x["above20"]:+.2f}%</span></td>'
+            f'<td>{x["ma60"]:.2f} <span class="{_cls(x["above60"])}">{x["above60"]:+.2f}%</span></td>'
+            f'<td>{x["ma250"]:.2f} <span class="{_cls(x["above250"])}">{x["above250"]:+.2f}%</span></td>'
+            f'<td class="dim">{x["pos"] if x["pos"] is not None else "-"}%</td></tr>'
+        )
+    idx_html = (
+        '<h2>四指数 · 上证为基准（沪深300 最后对照）</h2>'
+        '<div class="card" style="overflow-x:auto"><table><tr><th>指数</th><th>收盘</th><th>当日</th>'
+        '<th>20日线</th><th>60日线</th><th>250日线</th><th>60日位置</th></tr>'
+        + idx_html + '</table></div>'
+    ) if idx_html else ""
+    if p["bear"]:
+        pos20 = "已站上" if p["px"] >= p["ma20"] else "未站上"
+        pos60 = "已站上" if p["px"] >= p["ma60"] else "未站上"
+        first = "第一档 10% 条件满足" if pos20 == "已站上" else "第一档 10% 未满足"
+        second = "第二档 10% 条件满足" if pos60 == "已站上" else "第二档 10% 未满足"
+        bear_box = (
+            f'<div class="alert">上证指数在年线（250日 {p["ma250"]:.2f}）下方。'
+            f'按空仓纪律：总仓上限 30%（每档 10%）。'
+            f'上证 {p["px"]:.2f}；20日线 {p["ma20"]:.2f}（{pos20}，{first}），'
+            f'60日线 {p["ma60"]:.2f}（{pos60}，{second}）。不接「低位共振」信号。</div>'
+        )
+    else:
+        bear_box = ""
     share_txt = f'{p["share"]}%' + (f'（5日 {p["share_5d"]:+.1f}%）' if p["share_5d"] is not None else "") if p["share"] is not None else "—"
     # 折叠区：九流派 / 主线排名 / 基差 三块默认收起，第一屏只留「档位 + 资金三态 + 每日体检」
     n9 = p.get("nine") or {}
@@ -1163,8 +1228,9 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 {lag_html}
 <div class="hero">
   <div class="regime">{p['regime']} · {label}</div>
-  <div class="verdict">沪深300 {p['px']}（{p['above200']:+.1f}% vs 200日线）· 红利/300 比值{'站上' if p['rs_above'] else '跌破'} 60日线 {breadth_flag(p)}</div>
+  <div class="verdict">上证 {p['px']}（{p['above200']:+.1f}% vs 200日线）· 红利/300 比值{'站上' if p['rs_above'] else '跌破'} 60日线 {breadth_flag(p)}</div>
 </div>
+{idx_html}
 {layer_html}
 {fund_strip(p)}
     {daily_html}{bear_box}
@@ -1185,7 +1251,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 </div></details>
 {vchart}
 {basis_fold}
-<div class="foot">口径：量能分位=**沪深300** 20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接，分位为年化基差分位；三层框架见上方明细（环境管仓位、结构管方向、波动管当天真假）。数据源：中证指数官网、新浪期货、东方财富、中国货币网（FDR007/同业存单）、中金所（股指期权）、腾讯（恒指）。{p['src_note']}</div>
+<div class="foot">口径：量能分位=<b>沪深300</b> 20日均成交额在过去一年分布中的位置；相对强弱=中证红利收盘/沪深300收盘；基差=期货收盘−现货指数，主力合约按持仓量拼接，分位为年化基差分位；三层框架见上方明细（环境管仓位、结构管方向、波动管当天真假）。数据源：中证指数官网、新浪期货、东方财富、中国货币网（FDR007/同业存单）、中金所（股指期权）、腾讯（恒指）。{p['src_note']}</div>
 </div></body></html>"""
 
 
