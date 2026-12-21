@@ -6,6 +6,8 @@ import time
 import urllib.request
 from datetime import datetime, timezone, timedelta
 
+import chart_svg
+
 try:
     import daily_block
 except Exception:  # noqa
@@ -491,11 +493,20 @@ def main():
         weekly = series[::5]
         if weekly[-1][0] != series[-1][0]:
             weekly.append(series[-1])
+        # 2026-12-22：图表只看近 1000 个交易日（200 个周点，约 4 年）；
+        # 「2017 以来全样本」只用于均值/±1σ/分位，二者不要混。
+        # 注意先在完整序列上 [::5] 抽点，再取尾部，不能先截 1000 天再抽
+        # （那样每天新增一天会让抽样相位整体挪位）。
+        val_win = weekly[-200:]
         val = {"pe": round(cur, 2), "mean": round(mean, 2),
                "hi": round(mean + sd, 2), "lo": round(mean - sd, 2),
                "pct": pctile(pe, cur), "start": series[0][0], "n": len(series),
                "asof": series[-1][0],
-               "series": [round(x[1], 2) for x in weekly]}
+               "series": [round(x[1], 2) for x in val_win],
+               "chart_start": val_win[0][0], "chart_points": len(val_win),
+               "window": 1000,
+               # 日频 PE，给环境层 ERP 折线用（每周只取 1 点的 series 画不了 120 日线）
+               "pe_daily": [[x[0], round(x[1], 2)] for x in series[-160:]]}
     if not val.get("pe"):
         prev = (prev_payload().get("val") or {})
         if prev.get("pe"):
@@ -734,7 +745,7 @@ def val_chart(v):
     step = W / max(len(vals) - 1, 1)
     d = "M" + " L".join(f"{round(i * step, 1)},{yy(x)}" for i, x in enumerate(vals))
     cur = v["pe"]
-    return f"""<details><summary>市场估值曲线 · 中证全指市盈率（{v['start']} 至今 · {v['n']} 个交易日）</summary>
+    return f"""<details><summary>市场估值曲线 · 中证全指市盈率（近 {v.get('window', 1000)} 交易日 · 2017 以来全样本阈值）</summary>
 <div class="card" style="padding:14px 18px">
 <svg viewBox="0 0 1000 220" preserveAspectRatio="none" style="height:210px;width:100%">
 <path d="{d}" fill="none" stroke="#58a6ff" stroke-width="1.6"/>
@@ -745,8 +756,10 @@ def val_chart(v):
 <text x="10" y="{yy(v['hi']) - 8}" fill="#ff6b6b" font-size="13">高估线 {v['hi']}</text>
 <text x="10" y="{yy(v['mean']) + 18}" fill="#f0b429" font-size="13">均值 {v['mean']}</text>
 <text x="10" y="{yy(v['lo']) + 20}" fill="#2fd47a" font-size="13">低估线 {v['lo']}</text>
+<text x="4" y="214" fill="#6e7681" font-size="13">{v.get('chart_start', '')}</text>
+<text x="996" y="214" text-anchor="end" fill="#6e7681" font-size="13">{v['asof']}</text>
 </svg>
-<div class="sub">蓝线=中证全指市盈率（含银行，官方口径）· 红=均值+1σ · 黄=均值 · 绿=均值−1σ · 沪深300 {v.get('pe300') or '-'} · 中证金融 {v.get('pe_bank') or '-'}</div>
+<div class="sub">蓝线=近 {v.get('window', 1000)} 交易日（每 5 个交易日取 1 点，共 {len(vals)} 点）中证全指市盈率（含银行，官方口径）· 红/黄/绿虚线=2017 年以来全样本（{v['n']} 个交易日）均值+1σ {v['hi']} / 均值 {v['mean']} / −1σ {v['lo']}；{v['pct']}% 历史分位也按全样本，不随窗口缩短 · 沪深300 {v.get('pe300') or '-'} · 中证金融 {v.get('pe_bank') or '-'}</div>
 </div></details>"""
 
 
@@ -952,6 +965,37 @@ def etf_share_block(payload):
             "n": len(hist), "miss": mb + ms, "hist": hist, "probe": dict(_ETF_PROBE)}
 
 
+def etf_chart(e):
+    """ETF 份额线图：要到第 21 个交易日（b20 能算）才出，窗口用 hist 的 60 日。"""
+    hist = e.get("hist") or []
+    if e.get("b20") is None or len(hist) < 21:
+        return ""
+    pb, ps = [], []
+    for h in hist:
+        try:
+            d = str(h["d"])
+            pb.append((d, float(h["b"])))
+            ps.append((d, float(h["s"])))
+        except Exception:
+            continue
+    if len(pb) < 21:
+        return ""
+    try:
+        svgb = chart_svg.line_chart(pb, unit=" 亿份", aria="宽基 ETF 份额近 60 个交易日折线")
+        svgs = chart_svg.line_chart(ps, unit=" 亿份", aria="行业 ETF 份额近 60 个交易日折线")
+    except Exception:
+        return ""
+    return (
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));'
+        'gap:14px;margin-top:10px">'
+        '<div><div class="k">宽基 ETF 份额（5 只合计 · 亿份）</div>' + svgb + '</div>'
+        '<div><div class="k">行业 ETF 份额（5 只合计 · 亿份）</div>' + svgs + '</div>'
+        '</div>'
+        '<div class="sub">近 60 个交易日 · 判定阈值：宽基 20 日变化 ≥ +3% 或 ≤ −3%，'
+        '行业 ≥ +10%（只作提示、不参与打分）。线条跳变先看是不是份额拆分。</div>'
+    )
+
+
 def fund_strip(p):
     """资金三态：量 / 流 / 对冲。前两个投票，对冲只报状态——它是拥挤度，不是方向。"""
     t = p.get("today") or {}
@@ -1034,6 +1078,10 @@ def etf_details(p):
             verdict = "无显著异动。"
     miss = ("　未取到：" + "、".join(e["miss"])) if e.get("miss") else ""
     stale = (f'　⚠ 沿用 {e.get("asof")} 旧值（{e.get("err", "取数失败")}）' if e.get("stale") else "")
+    try:
+        etf_chart_html = etf_chart(e)
+    except Exception:
+        etf_chart_html = ""
     return f"""<details><summary>ETF 份额 · {head}</summary>
 <div class="card" style="padding:14px 18px">
 <div class="chk"><div class="row"><div class="l">宽基合计（510300/510050/588000/159915/510500）</div>
@@ -1041,6 +1089,7 @@ def etf_details(p):
 <div class="row"><div class="l">行业合计（512480/512660/512880/512170/515030）</div>
 <div class="r">{e['sector']:.0f} 亿份<div class="n">5 日 {'—' if e.get('s5') is None else f"{e['s5']:+.1f}%"} · 20 日 {'—' if s20 is None else f'{s20:+.1f}%'}</div></div></div>
 </div>
+{etf_chart_html}
 <div class="sub">{verdict}{miss}{stale}</div>
 <div class="sub">口径：份额 ≈ 东财总市值 ÷ 价格，误差 &lt;1%；分红/份额拆分会造成跳变。历史由本页每天运行累积，不从外部回补。</div>
 </div></details>"""
