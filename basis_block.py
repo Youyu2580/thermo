@@ -14,6 +14,8 @@ import re
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
+import chart_svg
+
 TZ = timezone(timedelta(hours=8))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
 
@@ -162,6 +164,7 @@ def _pct(vals, v):
 def build():
     months = _months()
     rows, asof, srcs, partial = [], "", set(), False
+    hist_by_prod = {}
     for prod, (label, code, mult) in SPEC.items():
         best = {}
         for (yy, mm) in months:
@@ -208,11 +211,47 @@ def build():
             "ann": round(ann, 2), "days": days,
             "pct": pct, "pct_raw": pct_raw, "n": len(hist),
         })
+        # 2026-12-22：把已经算出来的 250 日序列尾部导出，给 IF 年化基差折线用。
+        # 只额外存 120 日、3 列（日期/年化/合约），不增加取数。
+        hist_by_prod[prod] = [[x[0], round(x[5], 2), x[1]] for x in series[-120:]]
     if not rows:
         raise RuntimeError("期货基差取数失败（%s）" % ("; ".join(sorted(_ERRS)[:6]) or "新浪接口无返回"))
     return {"asof": asof, "window": WINDOW, "rows": rows,
             "src": "+".join(sorted(srcs)), "partial": partial,
+            "hist": hist_by_prod,
             "generated": datetime.now(TZ).strftime("%Y-%m-%d %H:%M")}
+
+
+def _if_chart(b):
+    """IF 年化基差近 120 交易日折线：0 轴 + 换月日竖虚线。数据不足时不出图。"""
+    h = (b.get("hist") or {}).get("IF") or []
+    pts = []
+    for row in h:
+        try:
+            pts.append((str(row[0]), float(row[1])))
+        except Exception:
+            continue
+    if len(pts) < 20:
+        return ""
+    markers, switches = [], []
+    for i in range(1, len(h)):
+        if str(h[i][2]) != str(h[i - 1][2]):
+            markers.append(i)
+            switches.append("%s 起 %s" % (str(h[i][0])[5:], h[i][2]))
+    try:
+        svg = chart_svg.line_chart(pts, zero=True, unit="%", markers=markers,
+                                   aria="IF 年化基差近 120 交易日折线，含 0 轴与换月竖线")
+    except Exception:
+        return ""
+    sw = ("；".join(switches) + "）") if switches else "无"
+    sw_txt = ("竖虚线 = 换月后的首个交易日（" + sw) if switches else "竖虚线 = 换月日"
+    return (
+        '<div class="card" style="padding:12px 14px;max-width:660px;margin-bottom:12px">%s'
+        '<div class="sub" style="margin-top:6px">近 120 个交易日 · 蓝线 = IF 主力合约年化基差'
+        '（基差率 × 365 / 距交割日）；灰线 = 0 轴（上 = 升水，下 = 贴水）；%s。'
+        '换月与临近交割时年化分母变小，读数会被放大（11 月底曾到 −30%%），别把跨月跳变当趋势。</div>'
+        '</div>'
+    ) % (svg, sw_txt)
 
 
 def html(b):
@@ -229,11 +268,16 @@ def html(b):
         )
     brief = " · ".join("%s %+.2f%%（年化分位 %s）" % (
         r["prod"], r["rate"], "—" if r["pct"] is None else "%d%%" % r["pct"]) for r in b["rows"])
+    try:
+        ifchart = _if_chart(b)
+    except Exception:
+        ifchart = ""
     return f"""<h2>对冲成本 · 期指基差（{b['asof']} 收盘 · 主力合约）</h2>
 <div class="card" style="padding:12px 16px;margin-bottom:12px">
 <div style="font-size:14px">{brief}</div>
 <div class="sub" style="margin-top:6px">负=贴水（期货比现货便宜）。贴水越深＝对冲盘越拥挤、悲观越贵，这是「拥挤度坐标」，不是方向信号：2019–2021 IC 长期深贴水，中证500 照样涨。</div>
 </div>
+{ifchart}
 <div class="grid">{cards}</div>
 <div class="sub">口径：主力合约按每日持仓量最大者拼接（不是连续合约），基差率=（期货收盘−现货）/现货；年化按距交割自然日折算；分位按**年化基差**取近 {b['window']} 个交易日（原始基差率分位在换月时会跳变，只保留在数据里作排查，不用于判断）。5–8 月分红季贴水含分红因素，读数天然偏低，别当情绪。数据源：新浪期货 + {b.get('src') or '东财'}指数{'；现货历史不足，分位未算' if b.get('partial') else ''}。</div>
 """
