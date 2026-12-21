@@ -21,6 +21,8 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
+import chart_svg
+
 TZ = timezone(timedelta(hours=8))
 CTX = ssl.create_default_context()
 CTX.check_hostname = False
@@ -125,7 +127,7 @@ def fetch_ncd():
 def fetch_treasury():
     """东财中美国债收益率：EMM00166466=中国10Y，EMG00001310=美国10Y。"""
     u = ("https://datacenter-web.eastmoney.com/api/data/v1/get?"
-         "reportName=RPTA_WEB_TREASURYYIELD&columns=ALL&pageSize=40"
+         "reportName=RPTA_WEB_TREASURYYIELD&columns=ALL&pageSize=500"
          "&sortColumns=SOLAR_DATE&sortTypes=-1&source=WEB&client=WEB")
     j = json.loads(_get(u, "https://data.eastmoney.com/"))
     out = []
@@ -135,6 +137,36 @@ def fetch_treasury():
         cn = _f(r.get("EMM00166466"))
         if d and (us is not None or cn is not None):
             out.append({"d": d, "us10y": us, "cn10y": cn})
+    return out
+
+
+def erp_history(val, trs, erp_w=None, limit=120):
+    """ERP 近 120 个交易日的日频序列：中证全指官方 PE 的倒数 − 10Y 国债。
+
+    val["pe_daily"] 由 update.py 在取估值时一并存（约 160 个交易日，含日期）。
+    10Y 用东财中美国债表（fetch_treasury 一次取 500 行≈两年）；与页面卡片的
+    中债 10Y 差 <1bp。最后一点若与 val.asof 同日则对齐卡片的 erp_w，避免
+    图上的「当前」和卡片数字差 0.01。
+    """
+    out = []
+    try:
+        ymap = {}
+        for r in trs or []:
+            d = str(r.get("d") or "")[:10]
+            v = r.get("cn10y")
+            if d and v is not None:
+                ymap[d] = float(v)
+        for row in val.get("pe_daily") or []:
+            d, pe = str(row[0])[:10], row[1]
+            y = ymap.get(d)
+            if y is None or not pe:
+                continue
+            out.append([d, round(100.0 / float(pe) - y, 2)])
+        if out and erp_w is not None and out[-1][0] == str(val.get("asof") or ""):
+            out[-1][1] = erp_w
+        out = out[-limit:]
+    except Exception:
+        return []
     return out
 
 
@@ -230,7 +262,80 @@ def build_env(payload):
         "erp_cheap": ERP_CHEAP, "erp_rich": ERP_RICH,
         "n_frr": len(frr),
     })
+    env["erp_hist"] = erp_history(val, trs, erp_w)
     return env
+
+
+def _erp_fold(env):
+    """ERP 近 120 交易日折线（默认折叠，口径见下方说明）。数据不足时不出图。"""
+    hist = env.get("erp_hist") or []
+    pts = []
+    for row in hist:
+        try:
+            pts.append((str(row[0]), float(row[1])))
+        except Exception:
+            continue
+    cheap, rich = env.get("erp_cheap"), env.get("erp_rich")
+    if len(pts) < 20 or cheap is None or rich is None:
+        return ""
+    try:
+        svg = chart_svg.line_chart(
+            pts, thresholds=[(cheap, "p90 %.2f" % cheap), (rich, "p25 %.2f" % rich)],
+            unit="pp", aria="ERP 近 120 交易日折线，含 p90 与 p25 两条阈值线")
+    except Exception:
+        return ""
+    cur = pts[-1][1]
+    if cur >= cheap:
+        head_txt = "≥ p90 %.2f → 上限 80%%" % cheap
+    elif cur <= rich:
+        head_txt = "≤ p25 %.2f → 上限 30%%" % rich
+    else:
+        head_txt = "中性 · 距 p90 %.2f 还差 %.2fpp" % (cheap, cheap - cur)
+    em = env.get("erp_m")
+    em_txt = ("全 A 中位 PE 的 ERP 是 %.2fpp，另一个口径、不套这两条线。" % em) if em is not None else ""
+    return (
+        '<details class="fold"><summary>ERP 近 120 交易日 · %.2fpp · %s</summary>'
+        '<div class="card" style="padding:12px 14px;max-width:660px">%s'
+        '<div class="sub" style="margin-top:6px">蓝线 = 1 / 中证全指 000985 官方 PE − 10Y 国债（pp）；'
+        '10Y 取东财中美国债表（与页面卡片的中债 10Y 差 &lt;1bp）。黄虚线 = 2019–2026 全样本 '
+        'p90 %.2f（≥ 则仓位上限 80%%）/ p25 %.2f（≤ 则上限 30%%），是固定阈值，不是滚动分位。'
+        ' %s</div></div></details>'
+    ) % (cur, head_txt, svg, cheap, rich, em_txt)
+
+
+def _vol_fold(p):
+    """波动层近 60 日折线：满 20 个交易日后才出图（数据自 2026-12-11 起自建）。"""
+    vh = ((p or {}).get("daily") or {}).get("vh") or []
+    rows = []
+    for h in vh[-60:]:
+        try:
+            rows.append((str(h["d"]), float(h["b"]), float(h["au"]),
+                         float(h["zt"]), float(h["dt"])))
+        except Exception:
+            continue
+    if len(rows) < 20:
+        return ""
+    try:
+        svg1 = chart_svg.multi_line_chart(
+            [("广度", "#58a6ff", [(r[0], r[1]) for r in rows]),
+             ("涨侧成交额占比", "#f0b429", [(r[0], r[2]) for r in rows])],
+            unit="%", ylim=(0, 100), fmt=".1f",
+            aria="波动层近 60 个交易日：广度与涨侧成交额占比（同 0 到 100% 轴）")
+        svg2 = chart_svg.multi_line_chart(
+            [("涨停", "#ff6b6b", [(r[0], r[3]) for r in rows]),
+             ("跌停", "#2fd47a", [(r[0], r[4]) for r in rows])],
+            unit="家", zero_axis=True, fmt=".0f",
+            aria="波动层近 60 个交易日：涨停与跌停家数")
+    except Exception:
+        return ""
+    return f"""<details class="fold"><summary>波动层近 {len(rows)} 交易日 · 广度 {rows[-1][1]:.1f}% · 涨侧占比 {rows[-1][2]:.1f}%</summary>
+<div class="card" style="padding:12px 14px;max-width:660px">
+{svg1}{svg2}
+<div class="sub" style="margin-top:6px">近 {len(rows)} 个交易日（{rows[0][0]} → {rows[-1][0]}；窗口最多 60 日）。
+上：广度 vs 涨侧成交额占比（同为 0–100% 轴）；下：涨停 / 跌停家数。
+只作快变量的连续观察，不进任何仓位或择时公式。额价差 = 涨侧占比 − 广度，TRIN = 家数比 ÷ 金额比，
+都是同一组数的换算，不另画。快照从 2026-12-11 起每日自建，满 20 个交易日才显示本图。</div>
+</div></details>"""
 
 
 # ==================== 结构层 ====================
@@ -559,6 +664,7 @@ def html(layer, p=None):
     st = layer.get("struct") or {}
     vol = layer.get("vol") or {}
     bear = bool((p or {}).get("bear"))
+    vh_n = len(((p or {}).get("daily") or {}).get("vh") or [])
 
     def tone(s, good_word):
         if s == good_word:
@@ -706,11 +812,19 @@ def html(layer, p=None):
         '<br><b>结构层</b>：恒指这一维已回测并证伪（与未来 20 日相关 +0.04；恒指跌超 8% 后 A 股未来 20 日'
         '反而 +1.67%、胜率 70%），已降为「只显示、不计数」；估值与对冲两维尚无完整历史'
         '（期货历史接口未通），标注未回测；被动资金要等 ETF 份额攒够 5/20 个交易日。'
-        '<br><b>波动层不可回测</b>：广度 / 额价差 / 阿姆士 / 连板都要「每日全市场快照」，公开源只给当天、'
-        '没有历史序列，所以这五个数只能当当天描述，不能进任何仓位或择时公式。'
+        f'<br><b>波动层不可回测</b>：广度 / 额价差 / 阿姆士 / 连板都要「每日全市场快照」，公开源只给当天；'
+        f'本页自 2026-12-11 起每日自建，已有 {vh_n} 个交易日，满 20 日会多一张走势图，但仍太短、不能回测，别当仓位信号。'
         '三个读数同源于一张 2×2 表（涨家数·跌家数·涨额·跌额），只算一项证据。'
         '期权 PCR 目前是中金所<b>股指期权</b>（IO 沪深300 / HO 上证50 / MO 中证1000），'
         'ETF 期权（300/500）接口未打通（上交所 sqlId 动态加载、新浪旧接口已停）。'
         '</div></div></details>'
     )
-    return head + detail
+    try:
+        erp_fold = _erp_fold(env)
+    except Exception:
+        erp_fold = ""
+    try:
+        vol_fold = _vol_fold(p)
+    except Exception:
+        vol_fold = ""
+    return head + erp_fold + vol_fold + detail
