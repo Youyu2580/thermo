@@ -253,15 +253,18 @@ def _kline_above_ma20(sym):
     return None
 
 
-def ma20_breadth(syms, target=2400, budget=420, workers=28, min_cov=0.7):
-    """固定样本量的 MA20 宽度：按代码哈希取前 target 只，样本构成逐日稳定，
-    避免「今天 1741 只、明天 2612 只」导致档位在阈值附近来回跳。
-    覆盖率不足 min_cov 时返回 None，让上层沿用上一次的值。"""
+def ma20_breadth(syms, target=None, budget=900, workers=40, min_cov=0.8):
+    """全市场 MA20 宽度（沪深A，不含北交所）：逐只日线算 close>MA20 的占比。
+
+    2026-12-22：从按代码哈希抽 2400 只改成全量——回测的 799 日 / 5526 只
+    本来就是全市场口径，线上不能用 2400 只的抽样去套同一套九格阈值。
+    target 仅保留作抽样排查；覆盖率不足 min_cov 时返回 None，沿用上次成功值。
+    """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     if not syms:
         return None
     order = sorted(syms, key=lambda x: hashlib.md5(str(x).encode()).hexdigest())
-    sample = order[:target]
+    sample = order[:target] if target is not None else order
     ok = hit = 0
     ex = ThreadPoolExecutor(max_workers=workers)
     try:
@@ -540,7 +543,8 @@ def html(d):
     if m20 is not None:
         stale = " · 今日取数失败，沿用上次" if (d.get("ma20") or {}).get("stale") else ""
         rows.append(_row("多少票站在 20 日线上", f'{m20:.0f}%',
-                         f'上涨 {ur:.0f}% × 均线 {m20:.0f}% → 落「{wx}」格 · 样本 {d["ma20"]["n"]} 只{stale}'))
+                         f'上涨 {ur:.0f}% × 均线 {m20:.0f}% → 落「{wx}」格 · 样本 {d["ma20"]["n"]} 只'
+                         f'（沪深A，不含北交所）{stale}'))
     rows.append(
         _row("跌的是大票还是小票", struct,
              " / ".join(f'{t["name"]} {t["up_ratio"]:.0f}%' for t in tiers)))
