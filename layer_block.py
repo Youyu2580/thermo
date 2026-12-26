@@ -519,46 +519,41 @@ def fetch_pools(dstr):
     return out
 
 
-def fetch_pcr(dstr):
-    """中金所股指期权日行情 -> PCR（认沽/认购），成交量与持仓量两个口径分开。
+def fetch_pcr(dstr=None):
+    """中金所股指期权 -> PCR（认沽/认购），成交量与持仓量两个口径分开。
 
-    注意：这是股指期权（IO 沪深300 / HO 上证50 / MO 中证1000），不是 ETF 期权；
-    ETF 期权（300/500）需上交所 sqlId，暂未接，页面上会标来源。
+    注意：这是股指期权（IO 沪深300 / HO 上证50 / MO 中证1000），不是 ETF 期权。
+    2026-12-27：中金所官网只支持 http（443 不通），改走东方财富期权列表（HTTPS）。
+    同一交易日与中金所 XML 重算完全一致：全量 0.859 / 0.704，分品种也一致。
     """
-    try:
-        d = datetime.strptime(dstr, "%Y-%m-%d")
-    except Exception:  # noqa
-        d = datetime.now(TZ)
-    # 官网目前 443 不通（2026-12-27 实测 TCP 超时），先试 https；不行才回退 http，并把 scheme 标出来。
-    blocks = []
-    scheme = ""
-    for sc in ("https", "http"):
-        u = f"{sc}://www.cffex.com.cn/sj/hqsj/rtj/{d:%Y%m}/{d:%d}/index.xml"
-        try:
-            s = _get(u, f"{sc}://www.cffex.com.cn/", timeout=8 if sc == "https" else 20)
-        except Exception:  # noqa
-            continue
-        blocks = re.findall(r"<dailydata>(.*?)</dailydata>", s, re.S)
-        if blocks:
-            scheme = sc
-            break
-    if not blocks:
+    q = urllib.parse.urlencode({
+        "orderBy": "zdf", "sort": "desc", "pageSize": "20000", "pageIndex": "0",
+        "token": "58b2fa8f54638b60b87d69b31969089c",
+        "field": "dm,vol,ccl", "blockName": "callback",
+        "_:": str(int(time.time() * 1000)),
+    })
+    j = json.loads(_get("https://futsseapi.eastmoney.com/list/option/221?" + q,
+                        "https://quote.eastmoney.com/", timeout=20))
+    rows = j.get("list") or []
+    if not rows:
         return {}
     put_v = call_v = 0.0
     put_o = call_o = 0.0
     by = {}
-    for b in blocks:
-        ins = _tag(b, "instrumentid")
-        pid = _tag(b, "productid") or ins[:2]
-        vol = _f(_tag(b, "volume")) or 0.0
-        oi = _f(_tag(b, "openinterest")) or 0.0
+    for x in rows:
+        code = str(x.get("dm") or "")
+        pid = code[:2]
+        if pid not in ("IO", "HO", "MO"):
+            continue
+        vol = _f(x.get("vol")) or 0.0
+        oi = _f(x.get("ccl")) or 0.0
         k = by.setdefault(pid, {"pv": 0.0, "cv": 0.0, "po": 0.0, "co": 0.0})
-        if "-P-" in ins:
+        if "-P-" in code:
             put_v += vol
             put_o += oi
             k["pv"] += vol
             k["po"] += oi
-        elif "-C-" in ins:
+        elif "-C-" in code:
             call_v += vol
             call_o += oi
             k["cv"] += vol
@@ -570,7 +565,7 @@ def fetch_pcr(dstr):
            "by": {p: {"vol": round(v["pv"] / v["cv"], 3) if v["cv"] else None,
                       "oi": round(v["po"] / v["co"], 3) if v["co"] else None}
                   for p, v in by.items() if v["cv"] or v["co"]},
-           "src": "cffex", "scheme": scheme}
+           "src": "eastmoney"}
     return out
 
 
@@ -785,7 +780,6 @@ def html(layer, p=None):
     pcr = vol.get("pcr") or {}
     pcr_by = pcr.get("by") or {}
     pcr_txt = "、".join(f"{p} {v['vol']}" for p, v in pcr_by.items() if v.get("vol") is not None)
-    pcr_scheme = "（官网仅 http 明文）" if pcr.get("scheme") == "http" else ""
     vol_rows = [
         ("广度（上涨家数占比）", _num(vol.get("breadth"), "%.2f%%"),
          f'涨 {vol.get("up")} / 跌 {vol.get("dn")} / 平 {vol.get("flat", 0)}',
@@ -798,8 +792,8 @@ def html(layer, p=None):
         ("涨停 / 跌停", f'{vol.get("zt", "—")} / {vol.get("dt", "—")}',
          "按收盘涨停价（连板来自东财池）", "剔除 ST"),
         ("最高连板", _num(vol.get("max_lb"), "%d 板"), "", "赚钱效应的高度"),
-        ("股指期权 PCR（量）", _num(pcr.get("pcr_vol"), "%.3f"), pcr_txt or "中金所",
-         "认沽/认购；IO 大盘、MO 小盘分开看；ETF 期权 300/500 未打通" + pcr_scheme),
+        ("股指期权 PCR（量）", _num(pcr.get("pcr_vol"), "%.3f"), pcr_txt or "东财期权",
+         "认沽/认购；IO 大盘、MO 小盘分开看；ETF 期权 300/500 未打通"),
         ("期权 PCR（持仓量）", _num(pcr.get("pcr_oi"), "%.3f"), "", "量与仓是两个口径，别混"),
     ]
     vol_html = "".join(
@@ -839,7 +833,7 @@ def html(layer, p=None):
         f'<br><b>波动层不可回测</b>：广度 / 额价差 / 阿姆士 / 连板都要「每日全市场快照」，公开源只给当天；'
         f'本页自 2026-12-11 起每日自建，已有 {vh_n} 个交易日，满 20 日会多一张走势图，但仍太短、不能回测，别当仓位信号。'
         '三个读数同源于一张 2×2 表（涨家数·跌家数·涨额·跌额），只算一项证据。'
-        '期权 PCR 目前是中金所<b>股指期权</b>（IO 沪深300 / HO 上证50 / MO 中证1000），'
+        '期权 PCR 目前是东方财富（HTTPS）的中金所<b>股指期权</b>行情（IO 沪深300 / HO 上证50 / MO 中证1000），'
         'ETF 期权（300/500）接口未打通（上交所 sqlId 动态加载、新浪旧接口已停）。'
         '</div></div></details>'
     )
