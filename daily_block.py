@@ -17,8 +17,7 @@ TZ = timezone(timedelta(hours=8))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "Chrome/122.0 Safari/537.36")
 CTX = ssl.create_default_context()
-CTX.check_hostname = False
-CTX.verify_mode = ssl.CERT_NONE
+# 2026-12-27：恢复默认 TLS 证书校验（此前 check_hostname=False + CERT_NONE）。
 SLEEP = [0.0]
 LIVE_JSON = "https://youyu2580.github.io/thermo/data.json"
 _PREV = [None]
@@ -573,7 +572,7 @@ def html(d):
     curve_note = f" · 国债曲线截至 {cd}" if cd and dt and cd != dt else ""
     stale_note = " · 沿用上次" if d.get("stale") else ""
     return (
-        '<h2>每日体检 · 白话版（收盘后 3 分钟）</h2>'
+        '<h2>每日体检 · 白话版（收盘后生成）</h2>'
         '<div class="chk">'
         f'<div class="chk-top"><span class="badge {wc}">{wx}</span>'
         f'<span class="chk-act">今天：{act}</span></div>'
