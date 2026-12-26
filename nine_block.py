@@ -311,7 +311,7 @@ def build(payload):
     if amt:
         if d_amt is not None:
             parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），较 {prev_date} 的 "
-                         f"{prev_amt:.0f} 亿 {_yi(d_amt)}（{amt_ratio:.2f}）")
+                         f"{prev_amt:.0f} 亿 {_yi(d_amt)}（量比 {amt_ratio:.2f}）")
         elif today.get("amt_ratio") is not None:
             parts.append(f"全 A 成交 {amt:.0f} 亿（含北交所），沪深300 成交额/20日均 {today['amt_ratio']:.2f}")
         else:
