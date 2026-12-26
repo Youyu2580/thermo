@@ -573,7 +573,7 @@ def main():
         "share_unit": "成交额",
         "regime": regime, "tone": tone, "bear": bear,
         "sectors": rows,
-        "src_note": ("（价格源：" + "、".join(used) + "；成交额：中证官网+新浪快照）") if used else "",
+        "src_note": ("（价格源：" + "、".join(used) + "；成交额：中证官网＋东财/新浪快照）") if used else "",
         "rs_series": [round(x, 4) for x in rs[-120:]],
         "rs_ma_series": [round(x, 4) for x in [ma(rs[:i + 1], 60) or rs[i] for i in range(len(rs) - 120, len(rs))]],
         "dates": [x["d"][5:] for x in dv[-120:]],
@@ -716,9 +716,6 @@ def top_cards(p):
         pe_note = f"2017 至今分位 · 仅描述（仓位看环境层 ERP）{pe_asof}"
     else:
         pe_txt, pe_note = "—", "估值取数失败"
-    amt_note = ""
-    if p.get("amt_asof") and p.get("amt_asof") != p.get("date"):
-        amt_note = f"（成交额截至 {p['amt_asof']}）"
     share_note = ""
     if p.get("share_asof") and p.get("share_asof") != p.get("date"):
         share_note = f" · 截至 {p['share_asof']}"
@@ -747,7 +744,7 @@ def val_chart(v):
     cur = v["pe"]
     return f"""<details><summary>市场估值曲线 · 中证全指市盈率（近 {v.get('window', 1000)} 交易日 · 2017 以来全样本阈值）</summary>
 <div class="card" style="padding:14px 18px">
-<svg viewBox="0 0 1000 220" preserveAspectRatio="none" style="height:210px;width:100%">
+<svg viewBox="0 0 1000 220" preserveAspectRatio="none" role="img" aria-label="中证全指市盈率近1000交易日曲线，含均值与一倍标准差阈值" style="height:210px;width:100%">
 <path d="{d}" fill="none" stroke="#58a6ff" stroke-width="1.6"/>
 <line x1="0" y1="{yy(v['hi'])}" x2="1000" y2="{yy(v['hi'])}" stroke="#ff6b6b" stroke-width="1.2" stroke-dasharray="7 5"/>
 <line x1="0" y1="{yy(v['mean'])}" x2="1000" y2="{yy(v['mean'])}" stroke="#f0b429" stroke-width="1.2" stroke-dasharray="7 5"/>
@@ -756,8 +753,8 @@ def val_chart(v):
 <text x="10" y="{yy(v['hi']) - 8}" fill="#ff6b6b" font-size="13">高估线 {v['hi']}</text>
 <text x="10" y="{yy(v['mean']) + 18}" fill="#f0b429" font-size="13">均值 {v['mean']}</text>
 <text x="10" y="{yy(v['lo']) + 20}" fill="#2fd47a" font-size="13">低估线 {v['lo']}</text>
-<text x="4" y="214" fill="#6e7681" font-size="13">{v.get('chart_start', '')}</text>
-<text x="996" y="214" text-anchor="end" fill="#6e7681" font-size="13">{v['asof']}</text>
+<text x="4" y="214" fill="#8b949e" font-size="13">{v.get('chart_start', '')}</text>
+<text x="996" y="214" text-anchor="end" fill="#8b949e" font-size="13">{v['asof']}</text>
 </svg>
 <div class="sub">蓝线=近 {v.get('window', 1000)} 交易日（每 5 个交易日取 1 点，共 {len(vals)} 点）中证全指市盈率（含银行，官方口径）· 红/黄/绿虚线=2017 年以来全样本（{v['n']} 个交易日）均值+1σ {v['hi']} / 均值 {v['mean']} / −1σ {v['lo']}；{v['pct']}% 历史分位也按全样本，不随窗口缩短 · 沪深300 {v.get('pe300') or '-'} · 中证金融 {v.get('pe_bank') or '-'}</div>
 </div></details>"""
@@ -874,11 +871,15 @@ def _em_etf_shares():
 
 
 def _sina_etf_shares():
-    """新浪 ETF 全表 → 份额 = 总市值 ÷ 价格。
+    """新浪 ETF 全表 → 份额 = nmc（流通市值，万元）÷ 价格。
 
     2026-12-12 起改用新浪：东财 push2 的 ulist/stock/clist 三路在云端也是全 0
     （Actions 里 probe 全是 0），而新浪 Market_Center 的 etf_hq_fund 节点本地和
-    云端都能拿到 mktcap（万元）与 trade。口径不变：份额是「份额」不是成交额。
+    云端都能拿到 nmc（万元）与 trade。口径不变：份额是「份额」不是成交额。
+
+    2026-12-27：不能用 mktcap。ETF 行的 mktcap 与 nmc 差很多；nmc/价 才和
+    turnoverratio×volume、东财 f84 对得上（510300：mktcap→241.2 亿份，
+    nmc→678.0 亿份，成交量÷换手率→678.0 亿份）。用错字段会把宽基份额低估 59%。
     """
     got = {}
     tmpl = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
@@ -902,7 +903,7 @@ def _sina_etf_shares():
             try:
                 code = str(x.get("code") or "")
                 px = float(x.get("trade") or 0)
-                mc = float(x.get("mktcap") or 0)   # 万元
+                mc = float(x.get("nmc") or 0)      # 流通市值（万元），= 总份额 × 价格
             except (TypeError, ValueError):
                 continue
             if code and px > 0 and mc > 0:
@@ -917,7 +918,7 @@ def etf_share_block(payload):
     prev = (prev_payload().get("etf") or {})
     # 换源（2026-12-12 东财→新浪）后旧 hist 的单位/匹配口径不一样，必须清空重攒，
     # 否则 20 日变化会拿「新浪全量」比「东财残缺值」，出个假数字。
-    SRC = "sina"
+    SRC = "sina_nmc"   # 2026-12-27 修复：字段从 mktcap 换到 nmc，旧 hist 必须作废重攒
     hist = [] if (prev.get("src") != SRC) else [
         h for h in (prev.get("hist") or [])
         if isinstance(h, dict) and h.get("d") and (h.get("b") or 0) > 0][-60:]
@@ -1019,6 +1020,8 @@ def fund_strip(p):
         tag, tcls = "一票未定", "dim"
 
     v_sub = "沪深300 20日均额分位" + (f" · 量比 {ratio:.2f}" if ratio is not None else "")
+    if p.get("amt_asof") and p.get("date") and p["amt_asof"] != p["date"]:
+        v_sub += f" · 成交额截至 {p['amt_asof']}"
     f_sub = "东财口径主力净流入" if flow is not None else "主力取数失败（缺一票）"
     ann, pctl, win = ifr.get("ann"), ifr.get("pct"), bb.get("window")
     if ann is None:
@@ -1091,7 +1094,7 @@ def etf_details(p):
 </div>
 {etf_chart_html}
 <div class="sub">{verdict}{miss}{stale}</div>
-<div class="sub">口径：份额 ≈ 东财总市值 ÷ 价格，误差 &lt;1%；分红/份额拆分会造成跳变。历史由本页每天运行累积，不从外部回补。</div>
+<div class="sub">口径：份额 = 新浪 nmc（流通市值）÷ 价格，误差 &lt;1%；分红/份额拆分会造成跳变。历史由本页每天运行累积，不从外部回补。</div>
 </div></details>"""
 
 
@@ -1125,6 +1128,11 @@ def render(p):
     if md and md != p.get("date"):
         lag_html = (f'<div class="alert">⚠ 本页主数据是 <b>{p.get("date")}</b>，最近交易日 <b>{md}</b> 已有收盘'
                     f'——结论是按旧日期算的，今天别照着做。</div>')
+    # 成交额链（中证官网底稿 + 东财/新浪快照）停在旧日期时，量能分位/量比会悄悄用旧值。
+    amt_alert = ""
+    if p.get("amt_asof") and p.get("date") and p["amt_asof"] != p["date"]:
+        amt_alert = (f'<div class="alert">⚠ 成交额停在 <b>{p["amt_asof"]}</b>（本页主数据 {p["date"]}）'
+                     f'——量能分位 / 量比 / 红利成交额占比可能还是旧值。</div>')
     # 基差块沿用旧值时也要刺眼：贴水/升水是可交易读数，悄悄停在上一周会把人骗反
     basis_html = basis_block.html(p.get("basis") or {}) if basis_block else ""
     bb = p.get("basis") or {}
@@ -1155,6 +1163,7 @@ def render(p):
             f'<td class="dim">{s["pos"] if s["pos"] is not None else "-"}%</td></tr>'
         )
     idx_html = ""
+    idx_m_html = ""
     for x in p.get("indices") or []:
         def _cls(v):
             return "up" if v > 0 else ("dn" if v < 0 else "dim")
@@ -1167,11 +1176,21 @@ def render(p):
             f'<td>{x["ma250"]:.2f} <span class="{_cls(x["above250"])}">{x["above250"]:+.2f}%</span></td>'
             f'<td class="dim">{x["pos"] if x["pos"] is not None else "-"}%</td></tr>'
         )
+        # 手机专用卡片：7 列表在 390px 只能靠横滑，60日位置会被挤出屏幕。
+        idx_m_html += (
+            f'<div class="idxm"><div class="ixm-h"><b>{x["name"]}</b><span>{x["close"]:.2f}</span>'
+            f'<span class="{_cls(x["chg"])}">{x["chg"]:+.2f}%</span></div>'
+            f'<div class="ixm-r">20日 {x["ma20"]:.2f} <span class="{_cls(x["above20"])}">{x["above20"]:+.2f}%</span>'
+            f' · 60日 {x["ma60"]:.2f} <span class="{_cls(x["above60"])}">{x["above60"]:+.2f}%</span></div>'
+            f'<div class="ixm-r">250日 {x["ma250"]:.2f} <span class="{_cls(x["above250"])}">{x["above250"]:+.2f}%</span>'
+            f' · 60日位置 {x["pos"] if x["pos"] is not None else "-"}%</div></div>'
+        )
     idx_html = (
         '<h2>四指数 · 上证为基准（沪深300 最后对照）</h2>'
-        '<div class="card" style="overflow-x:auto"><table><tr><th>指数</th><th>收盘</th><th>当日</th>'
+        '<div class="card idxwrap" style="overflow-x:auto"><table><tr><th>指数</th><th>收盘</th><th>当日</th>'
         '<th>20日线</th><th>60日线</th><th>250日线</th><th>60日位置</th></tr>'
         + idx_html + '</table></div>'
+        + ('<div class="idxm-grid">' + idx_m_html + '</div>' if idx_m_html else '')
     ) if idx_html else ""
     if p["bear"]:
         pos20 = "已站上" if p["px"] >= p["ma20"] else "未站上"
@@ -1207,6 +1226,7 @@ def render(p):
                   if basis_html else "")
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
 <title>资金温度计 {p['date']}</title>
 <style>
 *{{box-sizing:border-box}}
@@ -1239,7 +1259,7 @@ th{{text-align:left;color:#8b949e;font-weight:500;font-size:12px;padding:8px 6px
 td{{padding:8px 6px;border-bottom:1px solid #21262d}}
 .rk{{color:#8b949e;width:28px}} .up{{color:#ff6b6b}} .dn{{color:#2fd47a}} .dim{{color:#8b949e}}
 svg{{width:100%;height:130px;margin-top:8px}}
-.foot{{color:#6e7681;font-size:12px;margin-top:28px}}
+.foot{{color:#8b949e;font-size:12px;margin-top:28px}}
 details{{margin:10px 0;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:10px 16px}}
 summary{{cursor:pointer;color:#8b949e;font-size:13px}}
 details[open] summary{{margin-bottom:8px}}
@@ -1253,7 +1273,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 .chk .l{{color:#8b949e;font-size:13px;flex:1 1 40%}}
 .chk .r{{font-size:14px;font-weight:600;text-align:right;flex:1 1 55%;color:#e6edf3}}
 .chk .r .n{{font-size:12px;color:#8b949e;font-weight:400;margin-top:3px}}
-.chk-foot{{color:#6e7681;font-size:11px;margin-top:8px;line-height:1.5}}
+.chk-foot{{color:#8b949e;font-size:12px;margin-top:8px;line-height:1.5}}
 .nine-wrap{{padding:6px 14px}}
 .nine{{font-size:13px}}
 .nine th:nth-child(1){{width:112px}}
@@ -1271,11 +1291,25 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 .nine-sum span{{color:#8b949e}}
 @media(max-width:680px){{.nine thead{{display:none}}.nine tr{{display:block;border-bottom:1px solid #21262d;padding:10px 0}}.nine td{{display:block;border:0;padding:3px 0}}.nine td:nth-child(3){{margin-top:4px}}.nine-gates{{grid-template-columns:1fr}}}}
 @media(max-width:480px){{.chk .row{{flex-direction:column;gap:2px}}.chk .r{{text-align:left}}}}
+.idxm-grid{{display:none}}
+.swipe{{display:none}}
+@media(max-width:680px){{
+  .idxwrap{{display:none}}
+  .idxm-grid{{display:grid;gap:8px}}
+  .swipe{{display:block;color:#8b949e;font-size:12px;margin:0 0 4px}}
+  .idxm{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:10px 14px;font-size:13px}}
+  .ixm-h{{display:flex;gap:8px;align-items:baseline;font-size:15px}}
+  .ixm-h b{{margin-right:auto}}
+  .ixm-r{{color:#c9d1d9;font-size:12px;line-height:1.7}}
+  .detail{{overflow-x:auto}}
+  .detail table{{min-width:640px}}
+}}
 </style></head><body><div class="wrap">
 <h1>资金温度计 · 量价版的行情判定</h1>
 <div class="sub">数据截至 {p['date']} 收盘 · 最近交易日 {md or '—'} {'✓' if md == p.get('date') else '⚠'} {lag_note}· 生成于 {p['updated']} · 仅供自己复盘，不构成投资建议</div>
-{lag_html}
-<div class="hero">
+    {lag_html}
+    {amt_alert}
+    <div class="hero">
   <div class="regime">{p['regime']} · {label}</div>
   <div class="verdict">上证 {p['px']}（{p['above200']:+.1f}% vs 200日线）· 红利/300 比值{'站上' if p['rs_above'] else '跌破'} 60日线 {breadth_flag(p)}</div>
 </div>
@@ -1292,7 +1326,7 @@ h2{{font-size:14px;color:#8b949e;font-weight:500;margin:26px 0 8px}}
 </div></details>
 <details><summary>红利 / 沪深300 相对强弱曲线（近 120 交易日 · 蓝=比值 灰=60日线）</summary>
 <div class="card" style="padding:12px 16px">
-<svg viewBox="0 0 560 120" preserveAspectRatio="none">
+<svg viewBox="0 0 560 120" preserveAspectRatio="none" role="img" aria-label="红利与沪深300相对强弱比值曲线，近120交易日">
 <path d="{ma_d}" fill="none" stroke="#6e7681" stroke-width="1.2" stroke-dasharray="4 3"/>
 <path d="{rs_d}" fill="none" stroke="#58a6ff" stroke-width="1.8"/>
 </svg>
