@@ -78,7 +78,7 @@ def line_chart(points, thresholds=None, zero=False, unit="", markers=None,
             out.append(f'<line x1="{x0}" y1="{y:.1f}" x2="{x1}" y2="{y:.1f}" '
                        'stroke="#21262d" stroke-width="0.7"/>')
         out.append(f'<text x="{x0 - 4}" y="{y + 3.5:.1f}" text-anchor="end" '
-                   f'font-size="10" fill="#6e7681">{t:g}</text>')
+                   f'font-size="10" fill="#8b949e">{t:g}</text>')
 
     if zero:
         yz = Y(0.0)
@@ -129,7 +129,7 @@ def line_chart(points, thresholds=None, zero=False, unit="", markers=None,
                          (n - 1, "end", x1)):
         out.append(
             f'<text x="{x:.1f}" y="{height - 6}" text-anchor="{anchor}" '
-            f'font-size="10" fill="#6e7681">{escape(points[i][0][5:])}</text>'
+            f'font-size="10" fill="#8b949e">{escape(points[i][0][5:])}</text>'
         )
 
     out.append("</svg>")
@@ -194,7 +194,7 @@ def multi_line_chart(series, zero_axis=False, unit="", width=360, height=174,
         out.append(f'<line x1="{x0}" y1="{y:.1f}" x2="{x1}" y2="{y:.1f}" '
                    'stroke="#21262d" stroke-width="0.7"/>')
         out.append(f'<text x="{x0 - 4}" y="{y + 3.5:.1f}" text-anchor="end" '
-                   f'font-size="10" fill="#6e7681">{t:g}</text>')
+                   f'font-size="10" fill="#8b949e">{t:g}</text>')
 
     for idx, (name, color, p) in enumerate(ser):
         pts = [(round(X(i), 1), round(Y(v), 1)) for i, (_, v) in enumerate(p)]
@@ -218,7 +218,7 @@ def multi_line_chart(series, zero_axis=False, unit="", width=360, height=174,
                          (n - 1, "end", x1)):
         out.append(
             f'<text x="{x:.1f}" y="{height - 6}" text-anchor="{anchor}" '
-            f'font-size="10" fill="#6e7681">{escape(dates[i][5:])}</text>'
+            f'font-size="10" fill="#8b949e">{escape(dates[i][5:])}</text>'
         )
 
     out.append("</svg>")
