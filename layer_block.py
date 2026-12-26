@@ -25,8 +25,7 @@ import chart_svg
 
 TZ = timezone(timedelta(hours=8))
 CTX = ssl.create_default_context()
-CTX.check_hostname = False
-CTX.verify_mode = ssl.CERT_NONE
+# 2026-12-27：恢复默认 TLS 证书校验（此前 check_hostname=False + CERT_NONE）。
 UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
@@ -376,7 +375,7 @@ def build_struct(payload):
     pm = _f(daily.get("pe_med"))
     st["pe_med"] = pm
     st["pe_w"] = _f(daily.get("pe_w"))
-    st["pe300"] = _f(val.get("pe300")) or _f(val.get("pe"))
+    st["pe300"] = _f(val.get("pe300"))   # 缺就留空，别拿中证全指 PE 冒充沪深300
 
     # 中位 PE 历史分位：每天存一行，云端自然攒（不外部回补，和时间/资金温度计的做法一致）
     hist = [h for h in ((_prev().get("layer") or {}).get("struct") or {}).get("hist") or []
@@ -455,8 +454,14 @@ def build_struct(payload):
         bval, bwin = None, None
     if bval is not None:
         s = "偏强" if bval > 0.5 else ("偏弱" if bval < -0.5 else "中性")
-        dims.append({"k": "被动资金（宽基ETF份额）", "v": f"{bval:+.1f}% / {bwin}", "s": s,
-                     "n": f"宽基合计 {etf.get('broad')} 亿份 · 全表 {((etf.get('probe') or {}).get('sina') or '—')} 只"})
+        dim = {"k": "被动资金（宽基ETF份额）", "v": f"{bval:+.1f}% / {bwin}", "s": s,
+               "n": f"宽基合计 {etf.get('broad')} 亿份 · 全表 {((etf.get('probe') or {}).get('sina') or '—')} 只"}
+        if b20 is None:
+            # 2026-12-27：5 日值只展示、不计覆盖。此前没设 counted=False，cover 会虚增 1 项，
+            # 「覆盖不足·只观察」被误判成「分歧」。
+            dim["counted"] = False
+            dim["n"] += " · 仅 5 日值，20 日满后才计入"
+        dims.append(dim)
     # 3 对冲需求（IF 年化基差）：basis.ann =(期货−现货)/现货，负=贴水。
     #    贴水越深=期货端越弱、套保盘愿付成本越高 → 偏弱。
     ann = st["basis_ann"]
@@ -524,9 +529,19 @@ def fetch_pcr(dstr):
         d = datetime.strptime(dstr, "%Y-%m-%d")
     except Exception:  # noqa
         d = datetime.now(TZ)
-    u = "http://www.cffex.com.cn/sj/hqsj/rtj/%s/%s/index.xml" % (d.strftime("%Y%m"), d.strftime("%d"))
-    s = _get(u, "http://www.cffex.com.cn/")
-    blocks = re.findall(r"<dailydata>(.*?)</dailydata>", s, re.S)
+    # 官网目前 443 不通（2026-12-27 实测 TCP 超时），先试 https；不行才回退 http，并把 scheme 标出来。
+    blocks = []
+    scheme = ""
+    for sc in ("https", "http"):
+        u = f"{sc}://www.cffex.com.cn/sj/hqsj/rtj/{d:%Y%m}/{d:%d}/index.xml"
+        try:
+            s = _get(u, f"{sc}://www.cffex.com.cn/", timeout=8 if sc == "https" else 20)
+        except Exception:  # noqa
+            continue
+        blocks = re.findall(r"<dailydata>(.*?)</dailydata>", s, re.S)
+        if blocks:
+            scheme = sc
+            break
     if not blocks:
         return {}
     put_v = call_v = 0.0
@@ -555,7 +570,7 @@ def fetch_pcr(dstr):
            "by": {p: {"vol": round(v["pv"] / v["cv"], 3) if v["cv"] else None,
                       "oi": round(v["po"] / v["co"], 3) if v["co"] else None}
                   for p, v in by.items() if v["cv"] or v["co"]},
-           "src": "cffex"}
+           "src": "cffex", "scheme": scheme}
     return out
 
 
@@ -631,6 +646,13 @@ def build(payload):
         for x in h:
             if "bench" not in x:
                 x["bench"] = "sh000300"
+        # 2026-12-27：12-18 ~ 12-25 的 cover=3 来自被误计入的「5日 ETF 份额」维度。
+        # 该维度不足 20 日，只展示不计数；把这几天归档里的 cov / verdict 改回正确值。
+        for x in h:
+            if ("2026-12-18" <= str(x.get("d") or "") <= "2026-12-25"
+                    and x.get("cov") == 3 and x.get("s") == "分歧"):
+                x["cov"] = 2
+                x["s"] = "覆盖不足·只观察"
         d0 = payload.get("date")
         if d0:
             en = layer.get("env") or {}
@@ -751,7 +773,7 @@ def html(layer, p=None):
          "自建序列，60 日后切换为估值维度的主判据"),
         ("被动资金（宽基ETF份额）",
          (f"{st.get('etf_b20'):+.1f}% / 20日" if st.get("etf_b20") is not None
-          else (f"待积累 {etf_cur.get('n')}/20 日（不计入）" if etf_cur.get("n") else "取数失败")),
+          else (f"待积累 {etf_cur.get('n')}/21 日（满 21 日才计入）" if etf_cur.get("n") else "取数失败")),
          "新浪 ETF 全表（份额=总市值÷价格）；攒够 20 日才计入，缺码或失败时这一维不计入"),
         ("总市值/GDP", _num(st.get("buffett"), "%.1f%%"),
          f"市值 {st.get('mktcap_yi')} 亿 / GDP {st.get('gdp_yi')} 亿（{st.get('gdp_d') or '年度值'}）"),
@@ -763,6 +785,7 @@ def html(layer, p=None):
     pcr = vol.get("pcr") or {}
     pcr_by = pcr.get("by") or {}
     pcr_txt = "、".join(f"{p} {v['vol']}" for p, v in pcr_by.items() if v.get("vol") is not None)
+    pcr_scheme = "（官网仅 http 明文）" if pcr.get("scheme") == "http" else ""
     vol_rows = [
         ("广度（上涨家数占比）", _num(vol.get("breadth"), "%.2f%%"),
          f'涨 {vol.get("up")} / 跌 {vol.get("dn")} / 平 {vol.get("flat", 0)}',
@@ -776,7 +799,7 @@ def html(layer, p=None):
          "按收盘涨停价（连板来自东财池）", "剔除 ST"),
         ("最高连板", _num(vol.get("max_lb"), "%d 板"), "", "赚钱效应的高度"),
         ("股指期权 PCR（量）", _num(pcr.get("pcr_vol"), "%.3f"), pcr_txt or "中金所",
-         "认沽/认购；IO 大盘、MO 小盘分开看；ETF 期权 300/500 未打通"),
+         "认沽/认购；IO 大盘、MO 小盘分开看；ETF 期权 300/500 未打通" + pcr_scheme),
         ("期权 PCR（持仓量）", _num(pcr.get("pcr_oi"), "%.3f"), "", "量与仓是两个口径，别混"),
     ]
     vol_html = "".join(
@@ -793,7 +816,8 @@ def html(layer, p=None):
     )
     detail = (
         '<details class="fold"><summary>三层明细 · 口径 / 读数 / 阈值</summary>'
-        '<div class="card">'
+        '<div class="card detail">'
+        '<div class="sub swipe">← 左右滑动看全表 →</div>'
         '<div class="k" style="margin-top:6px">环境层：慢变量，只回答「能不能出门」</div>'
         '<table><tr><th>指标</th><th>读数</th><th>来源</th><th>口径</th></tr>'
         f'{env_html}</table>'
@@ -811,7 +835,7 @@ def html(layer, p=None):
         '所以只在 ERP 极端档给仓位上限，DR007 与利差只作描述。'
         '<br><b>结构层</b>：恒指这一维已回测并证伪（与未来 20 日相关 +0.04；恒指跌超 8% 后 A 股未来 20 日'
         '反而 +1.67%、胜率 70%），已降为「只显示、不计数」；估值与对冲两维尚无完整历史'
-        '（期货历史接口未通），标注未回测；被动资金要等 ETF 份额攒够 5/20 个交易日。'
+        '（期货历史接口未通），标注未回测；被动资金要等 ETF 份额攒满 21 个点（20 日变化）才计入。'
         f'<br><b>波动层不可回测</b>：广度 / 额价差 / 阿姆士 / 连板都要「每日全市场快照」，公开源只给当天；'
         f'本页自 2026-12-11 起每日自建，已有 {vh_n} 个交易日，满 20 日会多一张走势图，但仍太短、不能回测，别当仓位信号。'
         '三个读数同源于一张 2×2 表（涨家数·跌家数·涨额·跌额），只算一项证据。'
